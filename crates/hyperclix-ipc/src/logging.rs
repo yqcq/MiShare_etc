@@ -6,7 +6,6 @@ use std::{
     fmt::Write as _,
     fs::{self, File, OpenOptions},
     future::Future,
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -163,10 +162,14 @@ pub fn init(opts: LogInitOptions) -> Result<PathBuf> {
     let log_path = opts
         .directory
         .join(format!("{}{stamp}-{pid}.log", opts.file_prefix));
-    let file: File = OpenOptions::new()
-        .create_new(true)
-        .append(true)
-        .mode(0o600)
+    let mut opts_open = OpenOptions::new();
+    opts_open.create_new(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts_open.mode(0o600);
+    }
+    let file: File = opts_open
         .open(&log_path)
         .with_context(|| format!("create log file {}", log_path.display()))?;
 

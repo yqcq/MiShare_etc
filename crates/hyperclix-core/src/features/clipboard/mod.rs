@@ -16,7 +16,6 @@ use crate::{
 use anyhow::{Context, ensure};
 use std::{
     collections::BTreeMap,
-    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -164,10 +163,7 @@ impl Clipboard {
             "phone universalClipboard capability bit is disabled"
         );
         let cache = cache.as_ref().to_path_buf();
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&cache)?;
+        crate::common::create_private_dir(&cache)?;
         let (contents, initial) = broadcast::channel(32);
         let (state_tx, state) = watch::channel(ClipboardState::Running);
         let (stop, stopped) = watch::channel(false);
@@ -307,11 +303,39 @@ async fn run(
             event = incoming.recv() => match event {
                 Ok(SessionEvent::Disconnected(reason)) => break reason,
                 Ok(SessionEvent::Networking { module: 1, data }) => match TopicAdvertisement::decode(&data) {
+                    Ok(items) if items.is_empty() => {
+                        tracing::info!(
+                            target: "clipboard",
+                            "[clipboard] inbound Networking module=1 decoded 0 topic items (len={})",
+                            data.len()
+                        );
+                    }
                     Ok(items) => for metadata in items {
-                        context.session.report_phase(format!("clipboard: phone metadata sequence={} items={} extend={} advanced={}", metadata.sequence, metadata.mimes.len(), metadata.extended.len(), metadata.advanced));
+                        let mimes_label: Vec<String> = metadata
+                            .mimes
+                            .iter()
+                            .map(|&code| format!("{code}({})", mime::name(code)))
+                            .collect();
+                        let msg = format!(
+                            "clipboard: phone metadata sequence={} items={} mimes=[{}] extend={} advanced={}",
+                            metadata.sequence,
+                            metadata.mimes.len(),
+                            mimes_label.join(","),
+                            metadata.extended.len(),
+                            metadata.advanced
+                        );
+                        tracing::info!(target: "clipboard", "[clipboard] {msg}");
+                        context.session.report_phase(msg);
                         let generation = context.generation.fetch_add(1, Ordering::AcqRel) + 1;
                         context.updates.send_replace(());
                         if let Some(content) = inline_content(&metadata) {
+                            tracing::info!(
+                                target: "clipboard",
+                                "[clipboard] delivered inline content sequence={} text={} html={}",
+                                metadata.sequence,
+                                content.text.is_some(),
+                                content.html.is_some()
+                            );
                             let _ = context.contents.send(content);
                             continue;
                         }
@@ -327,7 +351,11 @@ async fn run(
                             Ok::<(), anyhow::Error>(())
                         });
                     },
-                    Err(error) => context.session.report_phase(format!("clipboard metadata decode failed: {error:#}")),
+                    Err(error) => {
+                        let msg = format!("clipboard metadata decode failed: {error:#}");
+                        tracing::warn!(target: "clipboard", "[clipboard] {msg} (len={})", data.len());
+                        context.session.report_phase(msg);
+                    }
                 },
                 Ok(_) => {}
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
@@ -355,7 +383,9 @@ async fn run(
             result = jobs.join_next(), if !jobs.is_empty() => if let Some(result) = result
                 && let Err(error) = result.context("clipboard content task aborted").and_then(|v| v)
             {
-                context.session.report_phase(format!("clipboard content handler failed: {error:#}"));
+                let msg = format!("clipboard content handler failed: {error:#}");
+                tracing::warn!(target: "clipboard", "[clipboard] {msg}");
+                context.session.report_phase(msg);
             },
         }
     };

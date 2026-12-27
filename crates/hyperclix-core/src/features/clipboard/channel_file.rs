@@ -152,13 +152,11 @@ pub(super) async fn receive_file(
         bail!("Expected SDK FILE offer");
     };
     let task = offer.task_id;
-    let mut file = match File::options()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(destination)
-        .await
-    {
+    let mut opts = File::options();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = match opts.open(destination).await {
         Ok(file) => file,
         Err(error) => {
             let _ = channel.send_raw(&files::event(task, FAILED)).await;

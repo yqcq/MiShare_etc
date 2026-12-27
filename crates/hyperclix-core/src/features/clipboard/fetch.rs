@@ -19,7 +19,7 @@ use crate::{
     session::{Channel, ChannelEvent},
 };
 pub(super) fn inline_content(metadata: &TopicAdvertisement) -> Option<ClipboardContent> {
-    // Single TEXT/HTML advertisements carry the complete UTF-8 value inline
+    // Single TEXT/HTML/BOTH advertisements carry the complete UTF-8 value inline
     // when shorter than the 2048-byte preview limit.
     if metadata.advanced
         || metadata.mimes.len() != 1
@@ -28,16 +28,37 @@ pub(super) fn inline_content(metadata: &TopicAdvertisement) -> Option<ClipboardC
     {
         return None;
     }
-    let value = String::from_utf8(metadata.extended.clone()).ok()?;
     match mime::name(metadata.mimes[0]) {
-        TEXT => Some(ClipboardContent {
-            text: Some(value),
-            ..Default::default()
-        }),
-        HTML => Some(ClipboardContent {
-            html: Some(value),
-            ..Default::default()
-        }),
+        TEXT => {
+            let value = String::from_utf8(metadata.extended.clone()).ok()?;
+            Some(ClipboardContent {
+                text: Some(value),
+                ..Default::default()
+            })
+        }
+        HTML => {
+            let value = String::from_utf8(metadata.extended.clone()).ok()?;
+            Some(ClipboardContent {
+                html: Some(value),
+                ..Default::default()
+            })
+        }
+        BOTH => {
+            // Desktop extension TLV: [item_index: u32 LE][utf8_byte_len: u32 LE][utf8 bytes]
+            if metadata.extended.len() < 8 {
+                return None;
+            }
+            let item = u32::from_le_bytes(metadata.extended[0..4].try_into().ok()?);
+            let len = u32::from_le_bytes(metadata.extended[4..8].try_into().ok()?) as usize;
+            if item != 0 || 8 + len != metadata.extended.len() {
+                return None;
+            }
+            let value = String::from_utf8(metadata.extended[8..].to_vec()).ok()?;
+            Some(ClipboardContent {
+                text: Some(value),
+                ..Default::default()
+            })
+        }
         _ => None,
     }
 }
@@ -321,4 +342,50 @@ async fn fetch_files(
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BOTH, TEXT, TopicAdvertisement, inline_content, mime};
+
+    #[test]
+    fn inline_content_decodes_plain_text() {
+        let meta = TopicAdvertisement {
+            sequence: 1,
+            advanced: false,
+            mimes: vec![mime::code(TEXT)],
+            extended: b"hello from phone".to_vec(),
+        };
+        let got = inline_content(&meta).unwrap();
+        assert_eq!(got.text.as_deref(), Some("hello from phone"));
+        assert!(got.html.is_none());
+    }
+
+    #[test]
+    fn inline_content_decodes_both_desktop_tlv() {
+        let payload = "你好 HyperClix".as_bytes();
+        let mut extended = Vec::new();
+        extended.extend(0u32.to_le_bytes());
+        extended.extend((payload.len() as u32).to_le_bytes());
+        extended.extend(payload);
+        let meta = TopicAdvertisement {
+            sequence: 2,
+            advanced: false,
+            mimes: vec![mime::code(BOTH)],
+            extended,
+        };
+        let got = inline_content(&meta).unwrap();
+        assert_eq!(got.text.as_deref(), Some("你好 HyperClix"));
+    }
+
+    #[test]
+    fn inline_content_rejects_malformed_both_tlv() {
+        let meta = TopicAdvertisement {
+            sequence: 3,
+            advanced: false,
+            mimes: vec![mime::code(BOTH)],
+            extended: b"not-a-tlv".to_vec(),
+        };
+        assert!(inline_content(&meta).is_none());
+    }
 }

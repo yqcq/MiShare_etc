@@ -309,9 +309,34 @@ fn select_default_gateway_from(
     best_fallback
 }
 
+#[cfg(target_os = "windows")]
+fn parse_windows_default_routes(output: &str) -> Vec<(Ipv4Addr, Ipv4Addr, u32)> {
+    let mut routes = Vec::new();
+    for line in output.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 5 || parts[0] != "0.0.0.0" || parts[1] != "0.0.0.0" {
+            continue;
+        }
+        let (Ok(gateway), Ok(iface_ip), Ok(metric)) = (
+            parts[2].parse::<Ipv4Addr>(),
+            parts[3].parse::<Ipv4Addr>(),
+            parts[4].parse::<u32>(),
+        ) else {
+            continue;
+        };
+        if gateway.is_unspecified() || gateway.is_loopback() || iface_ip.is_unspecified() {
+            continue;
+        }
+        routes.push((iface_ip, gateway, metric));
+    }
+    routes.sort_by_key(|&(_, _, metric)| metric);
+    routes
+}
+
 /// Resolve `(local_ip, gateway_ip)` for an active usable LAN default gateway.
 /// Prefers the default route matching `preferred_local_ip` (the NIC selected in UI),
 /// otherwise selects the lowest-metric usable non-VPN default gateway.
+#[cfg(target_os = "linux")]
 pub fn find_default_gateway_for_lan(
     preferred_local_ip: Option<Ipv4Addr>,
 ) -> Result<Option<(Ipv4Addr, Ipv4Addr)>> {
@@ -325,6 +350,39 @@ pub fn find_default_gateway_for_lan(
         raw_ipv4_interfaces()?,
         Path::new("/sys/class/net"),
     ))
+}
+
+#[cfg(target_os = "windows")]
+pub fn find_default_gateway_for_lan(
+    preferred_local_ip: Option<Ipv4Addr>,
+) -> Result<Option<(Ipv4Addr, Ipv4Addr)>> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let output = std::process::Command::new("route")
+        .args(["print", "0.0.0.0"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    let Ok(output) = output else {
+        return Ok(None);
+    };
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let routes = parse_windows_default_routes(&text);
+    if let Some(pref) = preferred_local_ip
+        && let Some((local, gw, _)) = routes.iter().copied().find(|(l, _, _)| *l == pref)
+    {
+        return Ok(Some((local, gw)));
+    }
+    Ok(routes.into_iter().next().map(|(local, gw, _)| (local, gw)))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub fn find_default_gateway_for_lan(
+    _preferred_local_ip: Option<Ipv4Addr>,
+) -> Result<Option<(Ipv4Addr, Ipv4Addr)>> {
+    Ok(None)
 }
 
 /// Enumerate physical Wi-Fi interfaces via Linux sysfs (`/sys/class/net/*/phy80211`),
@@ -989,5 +1047,33 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn parses_windows_route_print_default_gateway() {
+        let sample = r#"
+Active Routes:
+Network Destination        Netmask          Gateway       Interface  Metric
+          0.0.0.0          0.0.0.0     192.168.43.1    192.168.43.10     30
+          0.0.0.0          0.0.0.0      192.168.1.1    192.168.1.100     50
+===========================================================================
+"#;
+        let parsed = super::parse_windows_default_routes(sample);
+        assert_eq!(
+            parsed,
+            vec![
+                (
+                    Ipv4Addr::new(192, 168, 43, 10),
+                    Ipv4Addr::new(192, 168, 43, 1),
+                    30
+                ),
+                (
+                    Ipv4Addr::new(192, 168, 1, 100),
+                    Ipv4Addr::new(192, 168, 1, 1),
+                    50
+                ),
+            ]
+        );
     }
 }

@@ -6,8 +6,9 @@
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    os::fd::AsFd,
 };
+#[cfg(unix)]
+use std::os::fd::AsFd;
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
 
 /// Resolve the local network interface name that owns `local_ip`.
@@ -24,6 +25,7 @@ pub fn iface_for_ip(local_ip: Ipv4Addr) -> Option<String> {
 
 /// Best-effort `SO_BINDTODEVICE` pinning `socket` to an explicit interface (when provided)
 /// or to the interface owning `local_ip`.
+#[cfg(unix)]
 pub fn bind_device<S: AsFd>(socket: &S, iface: Option<&str>, local_ip: Ipv4Addr) {
     #[cfg(target_os = "linux")]
     {
@@ -41,6 +43,10 @@ pub fn bind_device<S: AsFd>(socket: &S, iface: Option<&str>, local_ip: Ipv4Addr)
     #[cfg(not(target_os = "linux"))]
     let _ = (socket, iface, local_ip);
 }
+
+/// No-op on non-Unix platforms (Windows routing is handled by local IP bind; future: `IP_UNICAST_IF`).
+#[cfg(not(unix))]
+pub fn bind_device<S>(_socket: &S, _iface: Option<&str>, _local_ip: Ipv4Addr) {}
 
 /// Bind a UDP socket on `(local_ip, port)` and pin it to `iface` (or `local_ip`'s interface).
 pub async fn bind_udp(local_ip: Ipv4Addr, port: u16, iface: Option<&str>) -> io::Result<UdpSocket> {

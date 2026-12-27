@@ -243,16 +243,33 @@ impl Session {
         let ble_session =
             Self::connect_ble(account, device, ble_options, cancelled.clone()).await?;
         let (lan_info, _) = Self::wait_ble_lan_info(&ble_session, &mut cancelled).await?;
+        let preferred = (!local_ip.is_unspecified()).then_some(local_ip);
+        let hotspot_ep = lan_info
+            .is_none()
+            .then(|| ble_session.hotspot_endpoint(preferred))
+            .flatten();
         let endpoint_name = ble_session.inner.endpoint.name.clone();
         let endpoint_device_type = ble_session.inner.endpoint.device_type;
         if let Err(error) = ble_session.close().await {
             tracing::debug!("[session] close bootstrap BLE session after LAN resolve: {error:#}");
         }
         ensure!(!*cancelled.borrow(), "connection cancelled");
-        let info = lan_info.context(
-            "phone did not report LAN IP and KCP port over BLE Networking (ensure phone is connected to Wi-Fi)",
-        )?;
-        let preferred = (!local_ip.is_unspecified()).then_some(local_ip);
+        let info = match lan_info {
+            Some(info) => info,
+            None => {
+                if let Some(endpoint) = hotspot_ep {
+                    if let Some(lan) =
+                        Self::probe_hotspot(account, &endpoint, options, &mut cancelled).await
+                    {
+                        return Ok(lan);
+                    }
+                    ensure!(!*cancelled.borrow(), "connection cancelled");
+                }
+                anyhow::bail!(
+                    "phone did not report LAN IP and KCP port over BLE Networking (ensure phone is connected to Wi-Fi)"
+                );
+            }
+        };
         let resolved_local = match crate::discovery::find_local_ip_in_subnet(info.ip, preferred) {
             Ok(Some(matched)) => {
                 if preferred.is_some_and(|p| p != matched) {
@@ -414,7 +431,6 @@ impl Session {
             anyhow::bail!("BLE connection disconnected while waiting for network info: {reason}");
         }
 
-        #[cfg(target_os = "linux")]
         if lan_info.is_none()
             && let Some(endpoint) = ble_session.hotspot_endpoint(preferred_local_ip)
         {
@@ -467,7 +483,6 @@ impl Session {
         Ok(ble_session)
     }
 
-    #[cfg(target_os = "linux")]
     fn hotspot_endpoint(&self, preferred_local_ip: Option<Ipv4Addr>) -> Option<DeviceEndpoint> {
         if self.state().kind() != Some(super::LinkKind::Ble) {
             return None;
@@ -483,7 +498,6 @@ impl Session {
         })
     }
 
-    #[cfg(target_os = "linux")]
     async fn probe_hotspot(
         account: &Account,
         endpoint: &DeviceEndpoint,
@@ -503,7 +517,7 @@ impl Session {
         tokio::pin!(probe);
         tokio::select! {
             biased;
-            reason = tokio::time::timeout(Duration::from_secs(2), wait_cancelled(cancelled)) => {
+            reason = tokio::time::timeout(Duration::from_secs(3), wait_cancelled(cancelled)) => {
                 stop.send_replace(true);
                 let _ = probe.await;
                 if reason.is_err() {

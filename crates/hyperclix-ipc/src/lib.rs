@@ -2,13 +2,15 @@
 use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
 
+#[cfg(unix)]
 mod client;
-#[cfg(feature = "flatpak")]
+#[cfg(all(unix, feature = "flatpak"))]
 pub mod flatpak;
 pub mod logging;
 pub mod mac;
 pub mod paths;
 pub mod process;
+#[cfg(unix)]
 pub use client::{DAEMON_RPC_CONTRACT, DaemonClient};
 
 /// UI activation actions sent between tray / secondary UI instances / daemon.

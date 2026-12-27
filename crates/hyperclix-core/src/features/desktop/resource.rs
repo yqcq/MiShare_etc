@@ -4,7 +4,6 @@ use std::{
     fs::File,
     io,
     net::Ipv4Addr,
-    os::unix::fs::FileExt,
     path::PathBuf,
     pin::Pin,
     sync::{
@@ -330,7 +329,19 @@ fn stream_file_range(
     let mut buf = vec![0u8; 64 * 1024];
     while sent < length {
         let wanted = (length - sent).min(buf.len() as u64) as usize;
-        match resource.file.read_at(&mut buf[..wanted], start + sent) {
+        let read_res = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileExt;
+                resource.file.read_at(&mut buf[..wanted], start + sent)
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::FileExt;
+                resource.file.seek_read(&mut buf[..wanted], start + sent)
+            }
+        };
+        match read_res {
             Ok(0) => {
                 let _ = tx.blocking_send(Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,

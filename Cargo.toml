@@ -7,6 +7,8 @@ members = [
     "crates/hyperclix-p2pd",
     "crates/hyperclixd",
     "crates/hyperclix-ui",
+    "crates/hyperclix-win-cli",
+    "crates/hyperclix-win-gui",
 ]
 resolver = "3"
 

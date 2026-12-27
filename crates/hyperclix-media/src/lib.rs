@@ -28,6 +28,7 @@ mod pipewire;
 mod player;
 mod rtsp;
 mod wfd;
+#[cfg(unix)]
 mod wfd_bridge;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,6 +207,7 @@ impl PlayerControl {
 
 #[cfg(feature = "decode")]
 pub use decode::probe_vaapi;
+#[cfg(unix)]
 pub use wfd_bridge::WfdBridge;
 
 #[cfg(feature = "decode")]

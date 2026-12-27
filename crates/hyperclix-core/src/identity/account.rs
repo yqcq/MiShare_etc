@@ -17,10 +17,7 @@ use openssl::{
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{
-    os::unix::fs::DirBuilderExt,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 fn device_subject(uid: &str, device_id: &str, device_type: u32) -> String {
     let device = URL_SAFE_NO_PAD.encode(Sha256::digest(device_id.as_bytes()));
@@ -594,10 +591,7 @@ impl AccountStore {
             .root
             .join(".staging")
             .join(uuid::Uuid::new_v4().simple().to_string());
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dir)?;
+        crate::common::create_private_dir(&dir)?;
         Ok(dir)
     }
 
@@ -614,10 +608,7 @@ impl AccountStore {
         );
         let id = format!("{}-{}", credentials.user_id.trim(), profile.slug());
         let target_dir = self.account_dir(&id)?;
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&target_dir)?;
+        crate::common::create_private_dir(&target_dir)?;
         save_private(
             &target_dir.join("credentials.json"),
             &serde_json::to_vec_pretty(credentials)?,

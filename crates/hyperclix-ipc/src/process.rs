@@ -4,10 +4,11 @@ use crate::paths;
 use anyhow::{Context, Result};
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
-    os::unix::fs::OpenOptionsExt,
     path::PathBuf,
     process::Stdio,
 };
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 
 /// Acquire an exclusive non-blocking lock for the single `hyperclix-ui` instance.
 /// Returns `None` if another UI instance already holds the lock.
@@ -16,14 +17,11 @@ pub fn try_acquire_ui_lock() -> Option<File> {
     if let Some(parent) = lock_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(lock_path)
-        .ok()?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let file = opts.open(lock_path).ok()?;
     file.try_lock().ok()?;
     Some(file)
 }
