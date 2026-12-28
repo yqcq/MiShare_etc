@@ -1,6 +1,6 @@
 //! Lightweight background Tokio worker owning HyperClix sessions, discovery, clipboard, and MiShare.
 
-use crate::{clipboard_win, settings};
+use crate::{clipboard_win, settings::{self, ConnectionPolicy}};
 use anyhow::{Context, Result, ensure};
 use hyperclix_core::{
     Account, AccountRecord, AccountStore, ConnectOptions, DeviceProfile, LinkKind, QrLogin,
@@ -9,14 +9,15 @@ use hyperclix_core::{
     discovery::{self, DeviceEndpoint},
     hotspot::LYRA_AP_SERVICE,
     mishare::{MiShare, TransferEvent, TransferTask},
-    proximity::{BleDevice, NearbyOptions, NearbyScanner},
+    proximity::{BleDevice, NearbyOptions, NearbyScanner, UpgradeClient},
 };
 use std::{
+    collections::HashSet,
     net::Ipv4Addr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{mpsc, watch};
 
@@ -26,6 +27,8 @@ pub struct BackendConfig {
     pub auto_clipboard: bool,
     pub always_receive_mishare: bool,
     pub auto_connect: bool,
+    pub connection_policy: ConnectionPolicy,
+    pub p2p_idle_timeout_secs: u64,
     pub preferred_device_addr: String,
     pub preferred_device_name: String,
     pub hotspot_ssid: String,
@@ -142,6 +145,10 @@ pub enum UiCommand {
     ToggleClipboard(bool),
     ToggleAlwaysReceive(bool),
     SetAutoConnect(bool),
+    SetConnectionPolicy(ConnectionPolicy),
+    SetP2pIdleTimeout(u64),
+    UpgradeToDirect,
+    DowngradeToBle,
     ClearPreferredDevice,
     UpdateHotspotSsid(String),
     SendClipboardText(String),
@@ -158,7 +165,7 @@ pub enum UiCommand {
         device_name: String,
         auto_clipboard: bool,
     },
-    Shutdown,
+    Shutdown(std::sync::mpsc::Sender<()>),
 }
 
 enum DiscoveredEntry {
@@ -187,6 +194,11 @@ struct WorkerState {
     always_receive_mishare: bool,
     auto_connect: bool,
     auto_connect_attempted: bool,
+    connection_policy: ConnectionPolicy,
+    p2p_idle_timeout_secs: u64,
+    isolated_nets: HashSet<String>,
+    last_direct_activity: Arc<Mutex<Option<Instant>>>,
+    active_transfer_count: Arc<std::sync::atomic::AtomicUsize>,
     preferred_device_addr: String,
     preferred_device_name: String,
     hotspot_ssid: String,
@@ -211,10 +223,21 @@ impl WorkerState {
             always_receive_mishare: cfg.always_receive_mishare,
             auto_connect: cfg.auto_connect,
             auto_connect_attempted: false,
+            connection_policy: cfg.connection_policy,
+            p2p_idle_timeout_secs: cfg.p2p_idle_timeout_secs,
+            isolated_nets: HashSet::new(),
+            last_direct_activity: Arc::new(Mutex::new(None)),
+            active_transfer_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             preferred_device_addr: cfg.preferred_device_addr,
             preferred_device_name: cfg.preferred_device_name,
             hotspot_ssid: cfg.hotspot_ssid,
             download_dir: cfg.download_dir,
+        }
+    }
+
+    fn touch_direct_activity(&self) {
+        if let Ok(mut g) = self.last_direct_activity.lock() {
+            *g = Some(Instant::now());
         }
     }
 }
@@ -239,15 +262,28 @@ pub fn spawn_backend(
 
             rt.block_on(async move {
                 let mut state = WorkerState::new(config);
-                while let Some(cmd) = cmd_rx.recv().await {
+                let mut idle_tick = tokio::time::interval(Duration::from_secs(15));
+                idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    let cmd = tokio::select! {
+                        maybe_cmd = cmd_rx.recv() => match maybe_cmd {
+                            Some(cmd) => cmd,
+                            None => break,
+                        },
+                        _ = idle_tick.tick() => {
+                            maybe_idle_downgrade(&mut state, &on_event).await;
+                            continue;
+                        }
+                    };
                     match cmd {
-                        UiCommand::Shutdown => {
+                        UiCommand::Shutdown(done) => {
                             stop_clipboard(&mut state, &on_event).await;
                             stop_recv_loop(&mut state, &on_event);
                             if let Some(task) = state.transfer.take() {
                                 task.cancel();
                             }
                             disconnect_session(&mut state, &on_event, false).await;
+                            let _ = done.send(());
                             break;
                         }
                         UiCommand::Init => handle_init(&mut state, &on_event, &cmd_tx_self).await,
@@ -304,6 +340,22 @@ pub fn spawn_backend(
                         }
                         UiCommand::SetAutoConnect(enable) => {
                             state.auto_connect = enable;
+                        }
+                        UiCommand::SetConnectionPolicy(policy) => {
+                            state.connection_policy = policy;
+                            if policy == ConnectionPolicy::SmartPower {
+                                state.touch_direct_activity();
+                            }
+                        }
+                        UiCommand::SetP2pIdleTimeout(secs) => {
+                            state.p2p_idle_timeout_secs = secs;
+                            state.touch_direct_activity();
+                        }
+                        UiCommand::UpgradeToDirect => {
+                            let _ = handle_upgrade_to_direct(&mut state, &on_event).await;
+                        }
+                        UiCommand::DowngradeToBle => {
+                            handle_downgrade_to_ble(&mut state, &on_event, "manual").await;
                         }
                         UiCommand::ClearPreferredDevice => {
                             state.preferred_device_addr.clear();
@@ -806,6 +858,374 @@ async fn wait_for_default_gateway(max_wait: Duration) -> Option<(Ipv4Addr, Ipv4A
     }
 }
 
+async fn scan_ble_fast(
+    account: &Account,
+    pref_addr: &str,
+    pref_name: &str,
+    max_duration: Duration,
+) -> Result<Vec<BleDevice>> {
+    let mut scanner = NearbyScanner::start(
+        account,
+        NearbyOptions {
+            adapter: None,
+            duration: max_duration,
+        },
+    )
+    .await?;
+    let mut updates = scanner.subscribe();
+    let pref_addr = pref_addr.trim().to_owned();
+    let pref_name = pref_name.trim().to_owned();
+    let started = Instant::now();
+    let mut first_same_phone_at: Option<Instant> = None;
+
+    let deadline = tokio::time::sleep(max_duration);
+    tokio::pin!(deadline);
+
+    loop {
+        let mut early_wait: Option<Duration> = None;
+        {
+            let list = updates.borrow();
+            let pref_found = !pref_addr.is_empty()
+                && list.iter().any(|d| {
+                    d.advertisement.same_account == Some(true)
+                        && d.address.eq_ignore_ascii_case(&pref_addr)
+                });
+            let pref_name_found = !pref_name.is_empty()
+                && list.iter().any(|d| {
+                    d.advertisement.same_account == Some(true)
+                        && d.name.eq_ignore_ascii_case(&pref_name)
+                });
+            let any_same_phone = list
+                .iter()
+                .any(|d| d.advertisement.same_account == Some(true) && d.advertisement.device_type == 1);
+
+            if pref_found || pref_name_found {
+                // Give WinRT ~400ms to deliver any follow-up LocalName/RSSI packet.
+                early_wait = Some(Duration::from_millis(400));
+            } else if any_same_phone {
+                let first = *first_same_phone_at.get_or_insert_with(Instant::now);
+                if first.elapsed() >= Duration::from_millis(1200)
+                    || started.elapsed() >= Duration::from_millis(1800)
+                {
+                    break;
+                }
+                early_wait = Some(
+                    Duration::from_millis(1200).saturating_sub(first.elapsed()),
+                );
+            }
+        }
+
+        if let Some(wait) = early_wait {
+            let timer = tokio::time::sleep(wait);
+            tokio::pin!(timer);
+            tokio::select! {
+                _ = &mut deadline => break,
+                _ = &mut timer => break,
+                res = updates.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                    // If preferred device is already seen, still wait out the short settle window.
+                    let list = updates.borrow();
+                    if (!pref_addr.is_empty()
+                        && list.iter().any(|d| d.advertisement.same_account == Some(true) && d.address.eq_ignore_ascii_case(&pref_addr)))
+                        || (!pref_name.is_empty()
+                            && list.iter().any(|d| d.advertisement.same_account == Some(true) && d.name.eq_ignore_ascii_case(&pref_name)))
+                    {
+                        break;
+                    }
+                }
+            }
+        } else {
+            tokio::select! {
+                _ = &mut deadline => break,
+                res = updates.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = scanner.close().await;
+    let mut found = updates.borrow().clone();
+    found.sort_by_key(|d| {
+        (
+            d.advertisement.same_account != Some(true),
+            std::cmp::Reverse(d.rssi.unwrap_or(i16::MIN)),
+        )
+    });
+    tracing::info!(
+        target: "session_ui",
+        "[smart] fast BLE scan finished in {}ms (devices={})",
+        started.elapsed().as_millis(),
+        found.len()
+    );
+    Ok(found)
+}
+
+fn isolated_net_key(peer_ip: Ipv4Addr, phone_ssid: Option<&str>) -> String {
+    let [a, b, c, _] = peer_ip.octets();
+    let ssid = phone_ssid.unwrap_or("").trim();
+    format!("{a}.{b}.{c}.0/24|{ssid}")
+}
+
+fn build_connected_event(session: &Session) -> BackendEvent {
+    let link_kind = link_kind_label(session.link_kind()).to_owned();
+    let endpoint = if session.peer_ip().is_unspecified() {
+        String::new()
+    } else if let Some(port) = session.peer_port() {
+        format!("{}:{port}", session.peer_ip())
+    } else {
+        session.peer_ip().to_string()
+    };
+    BackendEvent::Connected {
+        peer_name: session.peer_display_name().to_owned(),
+        peer_id: session.peer_short_id().to_owned(),
+        link_kind,
+        endpoint,
+    }
+}
+
+async fn connect_ble_smart_flow(
+    state: &mut WorkerState,
+    account: &Account,
+    target: &BleDevice,
+    policy: ConnectionPolicy,
+    force_lan_probe: bool,
+    on_event: &EventCallback,
+) -> Result<Session> {
+    let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+    let mut opts = connect_options(&state.device_name);
+
+    #[cfg(target_os = "windows")]
+    let upgrader = if policy != ConnectionPolicy::BleOnly {
+        match UpgradeClient::new("").await {
+            Ok(u) => {
+                opts.wifi_capabilities = Some(u.capabilities());
+                opts.p2p_device_address = Some(u.address().to_owned());
+                Some(u)
+            }
+            Err(err) => {
+                tracing::warn!(target: "session_ui", "UpgradeClient::new failed: {err:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    emit_status(on_event, 0, format!("正在连接 {}（单次 BLE 握手）...", target.name));
+    let ble_session = Session::connect_ble(account, target, opts.clone(), cancel_rx.clone()).await?;
+
+    if policy == ConnectionPolicy::BleOnly {
+        return Ok(ble_session);
+    }
+
+    // Wait briefly for phone Networking LAN info while keeping BLE open.
+    if let Some((peer_ip, _port, ssid)) = ble_session
+        .wait_peer_lan_endpoint(Duration::from_millis(1800), &mut cancel_rx)
+        .await
+    {
+        let same_subnet = discovery::find_local_ip_in_subnet(peer_ip, None)
+            .ok()
+            .flatten()
+            .is_some();
+        if same_subnet {
+            let net_key = isolated_net_key(peer_ip, ssid.as_deref());
+            let cached_isolated = !force_lan_probe && state.isolated_nets.contains(&net_key);
+            if cached_isolated {
+                tracing::info!(
+                    target: "session_ui",
+                    "[smart] skipping LAN probe (cached isolated network {net_key})"
+                );
+            } else {
+                emit_status(
+                    on_event,
+                    0,
+                    format!("正在快速探测局域网 LAN ({peer_ip}, 2s)...",),
+                );
+                let mut lan_opts = connect_options(&state.device_name);
+                lan_opts.timeout = Duration::from_secs(2);
+                if let Some((lan_session, _local_ip)) = ble_session
+                    .probe_lan_fast(None, lan_opts, Duration::from_secs(2), &mut cancel_rx)
+                    .await
+                {
+                    let _ = ble_session.close().await;
+                    return Ok(lan_session);
+                }
+                state.isolated_nets.insert(net_key.clone());
+                tracing::info!(
+                    target: "session_ui",
+                    "[smart] marked network {net_key} as isolated for this session"
+                );
+            }
+        }
+    }
+
+    if policy == ConnectionPolicy::SmartPower {
+        return Ok(ble_session);
+    }
+
+    // PreferDirect: upgrade the SAME authenticated BLE session in-place!
+    #[cfg(target_os = "windows")]
+    if let Some(upgrader) = upgrader {
+        emit_status(
+            on_event,
+            0,
+            format!("局域网不可达，正在原地开启 5G Wi-Fi Direct 直连 {}...", target.name),
+        );
+        if let Err(err) = upgrader
+            .upgrade_as_go(&ble_session, Duration::from_secs(20), cancel_rx)
+            .await
+        {
+            tracing::warn!(
+                target: "session_ui",
+                "[smart] in-place Wi-Fi Direct GO upgrade failed ({err:#}); keeping BLE online"
+            );
+            emit_status(
+                on_event,
+                2,
+                format!("Wi-Fi Direct 升级失败，已保持 BLE 在线（{err:#}）"),
+            );
+        }
+    }
+    Ok(ble_session)
+}
+
+async fn handle_upgrade_to_direct(
+    state: &mut WorkerState,
+    on_event: &EventCallback,
+) -> Result<()> {
+    let Some(session) = state.session.clone() else {
+        emit_status(on_event, 2, "请先连接设备");
+        anyhow::bail!("no active session");
+    };
+    match session.link_kind() {
+        Some(LinkKind::Direct | LinkKind::Lan) => {
+            state.touch_direct_activity();
+            return Ok(());
+        }
+        Some(LinkKind::Ble) => {}
+        None => anyhow::bail!("session link unavailable"),
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        on_event(BackendEvent::Busy(true));
+        emit_status(
+            on_event,
+            0,
+            format!("正在原地开启 5G Wi-Fi Direct 直连 {}...", session.peer_display_name()),
+        );
+        let upgrader = match UpgradeClient::new("").await {
+            Ok(u) => u,
+            Err(err) => {
+                on_event(BackendEvent::Busy(false));
+                emit_status(on_event, 3, format!("初始化 Wi-Fi Direct 失败: {err:#}"));
+                return Err(err);
+            }
+        };
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let res = upgrader
+            .upgrade_as_go(&session, Duration::from_secs(20), cancel_rx)
+            .await;
+        on_event(BackendEvent::Busy(false));
+        match res {
+            Ok(()) => {
+                state.touch_direct_activity();
+                on_event(build_connected_event(&session));
+                if state.always_receive_mishare {
+                    start_recv_loop(state, on_event);
+                }
+                emit_status(
+                    on_event,
+                    1,
+                    format!("已升为 Wi-Fi Direct · 5G 直连 {}", session.peer_display_name()),
+                );
+                Ok(())
+            }
+            Err(err) => {
+                emit_status(on_event, 3, format!("升级 Wi-Fi Direct 失败（仍保持 BLE 在线）: {err:#}"));
+                Err(err)
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        emit_status(on_event, 3, "当前平台不支持 Wi-Fi Direct GO 升级");
+        anyhow::bail!("unsupported platform")
+    }
+}
+
+async fn handle_downgrade_to_ble(
+    state: &mut WorkerState,
+    on_event: &EventCallback,
+    reason: &str,
+) {
+    let Some(session) = state.session.clone() else {
+        return;
+    };
+    if session.link_kind() != Some(LinkKind::Direct) {
+        return;
+    }
+    stop_recv_loop(state, on_event);
+    if let Err(err) = session.downgrade_to_primary(reason).await {
+        tracing::warn!(target: "session_ui", "downgrade_to_primary failed: {err:#}");
+        emit_status(on_event, 3, format!("降回 BLE 失败: {err:#}"));
+        return;
+    }
+    if let Ok(mut g) = state.last_direct_activity.lock() {
+        *g = None;
+    }
+    on_event(build_connected_event(&session));
+    let msg = if reason == "idle timeout" {
+        "Wi-Fi Direct 空闲超时，已自动降回 BLE 省电待机"
+    } else {
+        "已降回 BLE 省电待机（已关闭 5G 虚拟 AP）"
+    };
+    emit_status(on_event, 0, msg);
+}
+
+async fn maybe_idle_downgrade(state: &mut WorkerState, on_event: &EventCallback) {
+    if state.connection_policy != ConnectionPolicy::SmartPower {
+        return;
+    }
+    let timeout_secs = state.p2p_idle_timeout_secs;
+    if timeout_secs == 0 {
+        return;
+    }
+    let Some(ref session) = state.session else {
+        return;
+    };
+    if session.link_kind() != Some(LinkKind::Direct) {
+        return;
+    }
+    if state
+        .active_transfer_count
+        .load(std::sync::atomic::Ordering::Relaxed)
+        > 0
+    {
+        state.touch_direct_activity();
+        return;
+    }
+    let last = state.last_direct_activity.lock().ok().and_then(|g| *g);
+    let Some(last) = last else {
+        state.touch_direct_activity();
+        return;
+    };
+    if last.elapsed() >= Duration::from_secs(timeout_secs) {
+        tracing::info!(
+            target: "session_ui",
+            "[smart] Wi-Fi Direct idle for {}s (>= {}s); downgrading to BLE",
+            last.elapsed().as_secs(),
+            timeout_secs
+        );
+        handle_downgrade_to_ble(state, on_event, "idle timeout").await;
+    }
+}
+
 async fn handle_auto_connect(
     state: &mut WorkerState,
     on_event: &EventCallback,
@@ -821,12 +1241,18 @@ async fn handle_auto_connect(
         on_event,
         0,
         if lan_only {
-            "正在扫描附近小米手机以连接热点/LAN..."
+            "正在快速扫描附近小米手机以连接热点/LAN..."
         } else {
-            "自动连接：正在扫描附近同账号设备 (6s)..."
+            "自动连接：正在快速扫描附近同账号设备..."
         },
     );
-    let scan_res = scan_ble_sorted(&account, Duration::from_secs(6)).await;
+    let scan_res = scan_ble_fast(
+        &account,
+        &state.preferred_device_addr,
+        &state.preferred_device_name,
+        Duration::from_secs(6),
+    )
+    .await;
     on_event(BackendEvent::Scanning(false));
 
     let found = match scan_res {
@@ -854,7 +1280,6 @@ async fn handle_auto_connect(
     state.devices = found.into_iter().map(DiscoveredEntry::Ble).collect();
     on_event(BackendEvent::Devices(to_device_views(&state.devices)));
 
-    // Release any existing session before attempting BLE -> LAN.
     let had_ble = state
         .session
         .as_ref()
@@ -862,73 +1287,49 @@ async fn handle_auto_connect(
     if state.session.is_some() {
         disconnect_session(state, on_event, false).await;
         if had_ble {
-            tokio::time::sleep(Duration::from_millis(450)).await;
+            tokio::time::sleep(Duration::from_millis(350)).await;
         }
     }
 
     on_event(BackendEvent::Busy(true));
-    let opts = connect_options(&state.device_name);
-    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    if lan_only {
+        let mut lan_opts = connect_options(&state.device_name);
+        lan_opts.timeout = Duration::from_secs(6);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let lan_res = Session::connect_ble_to_lan(
+            &account,
+            &target,
+            Ipv4Addr::UNSPECIFIED,
+            lan_opts,
+            cancel_rx,
+        )
+        .await;
+        on_event(BackendEvent::Busy(false));
+        match lan_res {
+            Ok(session) => {
+                save_preferred_device(state, on_event, &target);
+                install_session(state, session, on_event, cmd_tx).await;
+            }
+            Err(lan_err) => {
+                emit_status(
+                    on_event,
+                    3,
+                    format!("连接手机热点/LAN 失败: {lan_err:#}（请确认手机已开启个人热点或在同一 Wi-Fi）"),
+                );
+            }
+        }
+        return;
+    }
 
-    emit_status(
-        on_event,
-        0,
-        format!("正在自动连接 {}（优先 LAN / 手机热点）...", target.name),
-    );
-    let lan_res = Session::connect_ble_to_lan(
-        &account,
-        &target,
-        Ipv4Addr::UNSPECIFIED,
-        opts.clone(),
-        cancel_rx.clone(),
-    )
-    .await;
-
-    match lan_res {
+    let policy = state.connection_policy;
+    let res = connect_ble_smart_flow(state, &account, &target, policy, false, on_event).await;
+    on_event(BackendEvent::Busy(false));
+    match res {
         Ok(session) => {
-            on_event(BackendEvent::Busy(false));
             save_preferred_device(state, on_event, &target);
             install_session(state, session, on_event, cmd_tx).await;
         }
-        Err(lan_err) if lan_only => {
-            on_event(BackendEvent::Busy(false));
-            emit_status(
-                on_event,
-                3,
-                format!("连接手机热点/LAN 失败: {lan_err:#}（请确认手机已开启个人热点或在同一 Wi-Fi）"),
-            );
-        }
-        Err(lan_err) => {
-            tracing::info!(
-                target: "session_ui",
-                "auto-connect BLE -> LAN failed ({lan_err:#}); falling back to BLE"
-            );
-            emit_status(
-                on_event,
-                0,
-                format!("LAN/热点暂不可用，正在回退到 BLE 连接 {}...", target.name),
-            );
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            let ble_res = Session::connect_ble(&account, &target, opts, cancel_rx).await;
-            on_event(BackendEvent::Busy(false));
-            match ble_res {
-                Ok(session) => {
-                    save_preferred_device(state, on_event, &target);
-                    install_session(state, session, on_event, cmd_tx).await;
-                    emit_status(
-                        on_event,
-                        2,
-                        format!(
-                            "已自动通过 BLE 连接 {}（如需文件互传/手机剪贴板，请开启手机热点或连同一 Wi-Fi 后点「连手机热点」）",
-                            target.name
-                        ),
-                    );
-                }
-                Err(ble_err) => {
-                    emit_status(on_event, 3, format!("自动连接失败: {ble_err:#}"));
-                }
-            }
-        }
+        Err(err) => emit_status(on_event, 3, format!("自动连接失败: {err:#}")),
     }
 }
 
@@ -1310,8 +1711,15 @@ async fn install_session(
         }
     });
 
+    let is_direct = session.link_kind() == Some(LinkKind::Direct);
+    let is_ble = session.link_kind() == Some(LinkKind::Ble);
     state.session = Some(session);
     state.session_watch_stop = Some(stop_tx);
+    if is_direct {
+        state.touch_direct_activity();
+    } else if let Ok(mut g) = state.last_direct_activity.lock() {
+        *g = None;
+    }
 
     on_event(BackendEvent::Connected {
         peer_name: peer_name.clone(),
@@ -1319,7 +1727,15 @@ async fn install_session(
         link_kind: link.clone(),
         endpoint,
     });
-    emit_status(on_event, 1, format!("已通过 {link} 连接 {peer_name}"));
+    if is_ble && state.connection_policy == ConnectionPolicy::SmartPower {
+        emit_status(
+            on_event,
+            1,
+            format!("已通过 BLE 省电待机连接 {peer_name}（发文件或点「升为高速直连」自动开启 5G Wi-Fi Direct）"),
+        );
+    } else {
+        emit_status(on_event, 1, format!("已通过 {link} 连接 {peer_name}"));
+    }
 
     if state.auto_clipboard {
         start_clipboard(state, on_event).await;
@@ -1373,12 +1789,37 @@ async fn handle_connect_device(
 
     let result = match (&target, mode) {
         (DiscoveredEntry::Ble(dev), "lan") => {
-            emit_status(on_event, 0, format!("正在通过 BLE 引导 {} 升级 LAN...", dev.name));
-            Session::connect_ble_to_lan(&account, dev, Ipv4Addr::UNSPECIFIED, opts, cancel_rx).await
+            // Single BLE handshake + fast LAN probe + in-place Wi-Fi Direct GO upgrade.
+            connect_ble_smart_flow(
+                state,
+                &account,
+                dev,
+                ConnectionPolicy::PreferDirect,
+                true,
+                on_event,
+            )
+            .await
+        }
+        (DiscoveredEntry::Ble(dev), "p2p") => {
+            connect_ble_smart_flow(
+                state,
+                &account,
+                dev,
+                ConnectionPolicy::PreferDirect,
+                false,
+                on_event,
+            )
+            .await
         }
         (DiscoveredEntry::Ble(dev), _) => {
             emit_status(on_event, 0, format!("正在通过 WinRT BLE 连接 {}...", dev.name));
-            Session::connect_ble(&account, dev, opts, cancel_rx).await
+            let mut ble_opts = opts;
+            #[cfg(target_os = "windows")]
+            if let Ok(u) = UpgradeClient::new("").await {
+                ble_opts.wifi_capabilities = Some(u.capabilities());
+                ble_opts.p2p_device_address = Some(u.address().to_owned());
+            }
+            Session::connect_ble(&account, dev, ble_opts, cancel_rx).await
         }
         (DiscoveredEntry::Mdns(ep), _) => {
             emit_status(on_event, 0, format!("正在通过 LAN 连接 {} ({}:{})...", ep.name, ep.ip, ep.port));
@@ -1466,7 +1907,13 @@ async fn disconnect_session(
         let _ = stop_tx.send(true);
     }
     if let Some(session) = state.session.take() {
+        if session.link_kind() == Some(LinkKind::Direct) {
+            let _ = session.downgrade_to_primary("session closing").await;
+        }
         let _ = session.close().await;
+    }
+    if let Ok(mut g) = state.last_direct_activity.lock() {
+        *g = None;
     }
     on_event(BackendEvent::Disconnected);
     on_event(BackendEvent::TransferState {
@@ -1721,8 +2168,46 @@ fn watch_transfer(
     on_event: EventCallback,
     fallback_dir: Option<PathBuf>,
 ) {
+    watch_transfer_tracked(
+        task,
+        direction,
+        on_event,
+        fallback_dir,
+        Arc::new(Mutex::new(None)),
+        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    );
+}
+
+fn watch_transfer_tracked(
+    task: TransferTask,
+    direction: &'static str,
+    on_event: EventCallback,
+    fallback_dir: Option<PathBuf>,
+    last_activity: Arc<Mutex<Option<Instant>>>,
+    active_count: Arc<std::sync::atomic::AtomicUsize>,
+) {
     let mut events = task.subscribe();
+    active_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut g) = last_activity.lock() {
+        *g = Some(Instant::now());
+    }
     tokio::spawn(async move {
+        struct ActiveGuard {
+            count: Arc<std::sync::atomic::AtomicUsize>,
+            last: Arc<Mutex<Option<Instant>>>,
+        }
+        impl Drop for ActiveGuard {
+            fn drop(&mut self) {
+                self.count.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                if let Ok(mut g) = self.last.lock() {
+                    *g = Some(Instant::now());
+                }
+            }
+        }
+        let _guard = ActiveGuard {
+            count: active_count,
+            last: last_activity.clone(),
+        };
         let mut waiting = direction == "接收";
         loop {
             match events.recv().await {
@@ -1752,6 +2237,9 @@ fn watch_transfer(
                 }),
                 Ok(TransferEvent::Offer(files)) => {
                     waiting = false;
+                    if let Ok(mut g) = last_activity.lock() {
+                        *g = Some(Instant::now());
+                    }
                     let total: u64 = files.iter().map(|f| f.size).sum();
                     on_event(BackendEvent::TransferState {
                         active: true,
@@ -1769,6 +2257,9 @@ fn watch_transfer(
                     file_count,
                 }) => {
                     waiting = false;
+                    if let Ok(mut g) = last_activity.lock() {
+                        *g = Some(Instant::now());
+                    }
                     let progress = if total > 0 {
                         (transferred as f64 / total as f64).clamp(0.0, 1.0) as f32
                     } else {
@@ -1858,21 +2349,38 @@ async fn handle_send_mishare(
     on_event: &EventCallback,
     paths: Vec<PathBuf>,
 ) {
-    let Some(session) = state.session.clone() else {
-        emit_status(on_event, 2, "请先通过 LAN 连接设备");
+    let Some(mut session) = state.session.clone() else {
+        emit_status(on_event, 2, "请先连接设备");
         return;
     };
-    if !matches!(session.link_kind(), Some(LinkKind::Lan | LinkKind::Direct)) {
-        emit_status(on_event, 2, "MiShare 需要 LAN 连接，请先使用「BLE → LAN」或手动直连");
-        return;
-    }
     if paths.is_empty() {
         return;
     }
+    if session.link_kind() == Some(LinkKind::Ble) {
+        if handle_upgrade_to_direct(state, on_event).await.is_err() {
+            return;
+        }
+        let Some(upgraded) = state.session.clone() else {
+            return;
+        };
+        session = upgraded;
+    }
+    if !matches!(session.link_kind(), Some(LinkKind::Lan | LinkKind::Direct)) {
+        emit_status(on_event, 2, "MiShare 需要 LAN 或 Wi-Fi Direct 直连");
+        return;
+    }
+    state.touch_direct_activity();
     let mishare = MiShare::new(session, state.device_name.clone());
     let task = mishare.send_files(paths);
     state.transfer = Some(task.clone());
-    watch_transfer(task, "发送", on_event.clone(), None);
+    watch_transfer_tracked(
+        task,
+        "发送",
+        on_event.clone(),
+        None,
+        state.last_direct_activity.clone(),
+        state.active_transfer_count.clone(),
+    );
 }
 
 fn stop_recv_loop(state: &mut WorkerState, on_event: &EventCallback) {
@@ -1912,6 +2420,8 @@ fn start_recv_loop(state: &mut WorkerState, on_event: &EventCallback) {
     let dest = state.download_dir.clone();
     let on_ev = on_event.clone();
     let current_slot = state.recv_current_task.clone();
+    let last_activity = state.last_direct_activity.clone();
+    let active_count = state.active_transfer_count.clone();
 
     on_ev(BackendEvent::TransferState {
         active: false,
@@ -1936,10 +2446,14 @@ fn start_recv_loop(state: &mut WorkerState, on_event: &EventCallback) {
             }
             let mut events = task.subscribe();
             let mut saw_error = false;
+            let mut in_transfer = false;
             loop {
                 tokio::select! {
                     changed = stop_rx.changed() => {
                         if changed.is_err() || *stop_rx.borrow() {
+                            if in_transfer {
+                                active_count.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                            }
                             task.cancel();
                             if let Ok(mut guard) = current_slot.lock() {
                                 *guard = None;
@@ -1965,6 +2479,13 @@ fn start_recv_loop(state: &mut WorkerState, on_event: &EventCallback) {
                             });
                         }
                         Ok(TransferEvent::Offer(files)) => {
+                            if !in_transfer {
+                                in_transfer = true;
+                                active_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            if let Ok(mut g) = last_activity.lock() {
+                                *g = Some(Instant::now());
+                            }
                             let total: u64 = files.iter().map(|f| f.size).sum();
                             on_ev(BackendEvent::TransferState {
                                 active: true,
@@ -1981,6 +2502,9 @@ fn start_recv_loop(state: &mut WorkerState, on_event: &EventCallback) {
                             file_index,
                             file_count,
                         }) => {
+                            if let Ok(mut g) = last_activity.lock() {
+                                *g = Some(Instant::now());
+                            }
                             let progress = if total > 0 {
                                 (transferred as f64 / total as f64).clamp(0.0, 1.0) as f32
                             } else {
@@ -2000,6 +2524,13 @@ fn start_recv_loop(state: &mut WorkerState, on_event: &EventCallback) {
                             });
                         }
                         Ok(TransferEvent::Complete(summary)) => {
+                            if in_transfer {
+                                in_transfer = false;
+                                active_count.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            if let Ok(mut g) = last_activity.lock() {
+                                *g = Some(Instant::now());
+                            }
                             let first_path = summary
                                 .files
                                 .first()
@@ -2027,6 +2558,10 @@ fn start_recv_loop(state: &mut WorkerState, on_event: &EventCallback) {
                             break;
                         }
                         Ok(TransferEvent::Cancelled) => {
+                            if in_transfer {
+                                in_transfer = false;
+                                active_count.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                            }
                             on_ev(BackendEvent::TransferState {
                                 active: false,
                                 receiving_waiting: !*stop_rx.borrow(),
@@ -2037,6 +2572,10 @@ fn start_recv_loop(state: &mut WorkerState, on_event: &EventCallback) {
                             break;
                         }
                         Ok(TransferEvent::Failed(err)) => {
+                            if in_transfer {
+                                in_transfer = false;
+                                active_count.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                            }
                             saw_error = true;
                             on_ev(BackendEvent::TransferState {
                                 active: false,

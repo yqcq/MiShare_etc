@@ -691,6 +691,110 @@ impl Session {
     fn peer_lan_info(&self) -> Option<crate::session::PeerLanInfo> {
         self.inner.peer_lan.lock().unwrap().clone()
     }
+    /// Learned peer LAN `(ip, port, ssid)` reported via `Networking` over BLE, if any.
+    pub fn peer_lan_endpoint(&self) -> Option<(Ipv4Addr, u16, Option<String>)> {
+        let info = self.peer_lan_info()?;
+        Some((info.ip, info.port, info.ssid))
+    }
+    /// Wait briefly for the peer's `Networking` LAN info over an authenticated BLE session.
+    pub async fn wait_peer_lan_endpoint(
+        &self,
+        max_wait: Duration,
+        cancelled: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Option<(Ipv4Addr, u16, Option<String>)> {
+        if let Some(info) = self.peer_lan_endpoint() {
+            return Some(info);
+        }
+        let mut events = self.events();
+        let deadline = tokio::time::sleep(max_wait);
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                biased;
+                _ = wait_cancelled(cancelled) => return None,
+                _ = &mut deadline => return self.peer_lan_endpoint(),
+                ev = events.recv() => match ev {
+                    Ok(SessionEvent::Networking { .. }) => {
+                        if let Some(info) = self.peer_lan_endpoint() {
+                            return Some(info);
+                        }
+                    }
+                    Ok(SessionEvent::Disconnected(_))
+                    | Err(broadcast::error::RecvError::Closed) => return None,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Ok(_) => {}
+                }
+            }
+        }
+    }
+    /// Probe the peer's LAN KCP endpoint with a short timeout while keeping this
+    /// authenticated BLE session alive (avoids a second BLE handshake on fallback).
+    pub async fn probe_lan_fast(
+        &self,
+        preferred_local_ip: Option<Ipv4Addr>,
+        options: ConnectOptions,
+        probe_timeout: Duration,
+        cancelled: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Option<(Self, Ipv4Addr)> {
+        let info = self.peer_lan_info()?;
+        let local_ip = crate::discovery::find_local_ip_in_subnet(info.ip, preferred_local_ip)
+            .ok()
+            .flatten()?;
+        let endpoint = DeviceEndpoint {
+            local_ip,
+            ip: info.ip,
+            port: info.port,
+            ..self.inner.endpoint.clone()
+        };
+        tracing::info!(
+            target: "session",
+            "[session] fast LAN probe (keeping BLE open): local={local_ip} peer={}:{} ssid={:?} timeout={}ms",
+            endpoint.ip,
+            endpoint.port,
+            info.ssid.as_deref(),
+            probe_timeout.as_millis(),
+        );
+        let (stop, rx) = tokio::sync::watch::channel(false);
+        let probe = Self::connect(self.account(), &endpoint, options, rx);
+        tokio::pin!(probe);
+        tokio::select! {
+            biased;
+            reason = tokio::time::timeout(probe_timeout, wait_cancelled(cancelled)) => {
+                stop.send_replace(true);
+                let _ = probe.await;
+                if reason.is_err() {
+                    tracing::info!(
+                        target: "session",
+                        "[session] fast LAN probe timed out ({}ms): {}:{}",
+                        probe_timeout.as_millis(),
+                        info.ip,
+                        info.port,
+                    );
+                }
+                None
+            }
+            result = &mut probe => match result {
+                Ok(lan) => {
+                    tracing::info!(
+                        target: "session",
+                        "[session] fast LAN probe succeeded: local={local_ip} peer={}:{}",
+                        info.ip,
+                        info.port,
+                    );
+                    Some((lan, local_ip))
+                }
+                Err(error) => {
+                    tracing::info!(
+                        target: "session",
+                        "[session] fast LAN probe failed ({error:#}): {}:{}",
+                        info.ip,
+                        info.port,
+                    );
+                    None
+                }
+            },
+        }
+    }
     pub(crate) fn peer_service_data(&self, unique_name: &str) -> Option<Vec<u8>> {
         self.inner
             .peer_services
@@ -1006,6 +1110,94 @@ impl Session {
             .await
             .context("timed out opening RTM service channel")?
             .context("RTM service channel setup interrupted")?
+    }
+    /// Diagnostic: send a raw `LinkUpgradeFrame` query on a fresh Networking logical
+    /// channel and wait for the phone's `LinkUpgrade` / `LinkUpgradeFailed` response.
+    /// When `keep_open` is `true`, the caller must cancel `full` (or reply on it).
+    pub async fn probe_link_upgrade_query_open(
+        &self,
+        query: &[u8],
+        timeout: Duration,
+        keep_open: bool,
+    ) -> Result<(u32, Vec<u8>)> {
+        let mut events = self.events();
+        let full = self.begin_link_upgrade(query, timeout).await?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let res = tokio::time::timeout_at(deadline, async {
+            loop {
+                match events.recv().await {
+                    Ok(SessionEvent::LinkUpgrade {
+                        full: ev_full,
+                        frame,
+                        ..
+                    }) if ev_full == full => return Ok((full, frame)),
+                    Ok(SessionEvent::LinkUpgradeFailed {
+                        full: ev_full,
+                        reason,
+                    }) if ev_full == full => {
+                        anyhow::bail!("link upgrade failed: {reason}");
+                    }
+                    Ok(SessionEvent::Disconnected(reason)) => {
+                        anyhow::bail!("session disconnected: {reason}");
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        anyhow::bail!("event stream closed");
+                    }
+                    Ok(_) => {}
+                }
+            }
+        })
+        .await
+        .context("timed out waiting for LinkUpgrade response")?;
+        if !keep_open || res.is_err() {
+            let _ = self.cancel_link_upgrade(full).await;
+        }
+        res
+    }
+    pub async fn probe_link_upgrade_query(
+        &self,
+        query: &[u8],
+        timeout: Duration,
+    ) -> Result<(u32, Vec<u8>)> {
+        self.probe_link_upgrade_query_open(query, timeout, false)
+            .await
+    }
+    pub async fn send_link_upgrade_frame(
+        &self,
+        full: u32,
+        frame: &[u8],
+        envelope: u8,
+    ) -> Result<()> {
+        let (reply, wait) = oneshot::channel();
+        self.inner
+            .commands
+            .send(Command::SendLinkUpgradeFrame {
+                full,
+                frame: frame.to_vec(),
+                envelope,
+                reply,
+            })
+            .await
+            .context("connection is closed")?;
+        wait.await?
+    }
+    pub async fn cancel_upgrade_logical(&self, full: u32) -> Result<()> {
+        self.cancel_link_upgrade(full).await
+    }
+    /// Gracefully retire the secondary physical link (e.g. Wi-Fi Direct GO)
+    /// while preserving the primary authenticated BLE session.
+    pub async fn downgrade_to_primary(&self, reason: impl Into<String>) -> Result<()> {
+        let (reply, wait) = oneshot::channel();
+        self.inner
+            .commands
+            .send(Command::RetireSecondary {
+                reason: reason.into(),
+                reply,
+            })
+            .await
+            .context("connection is closed")?;
+        wait.await?
     }
     pub async fn close(&self) -> Result<()> {
         let _closing = self.inner.close.lock().await;

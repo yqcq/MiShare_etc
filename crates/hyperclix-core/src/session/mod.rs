@@ -199,6 +199,8 @@ pub(crate) struct UpgradePhysicalParams {
     pub(crate) local: Ipv4Addr,
     pub(crate) peer: Ipv4Addr,
     pub(crate) direct_group: Option<DirectGroup>,
+    pub(crate) server: bool,
+    pub(crate) initial_dgram: Option<Vec<u8>>,
     pub(crate) timeout: Duration,
 }
 
@@ -215,8 +217,20 @@ enum Command {
     CancelActiveLinkUpgrade {
         reply: oneshot::Sender<Result<()>>,
     },
+    SendLinkUpgradeFrame {
+        full: u32,
+        frame: Vec<u8>,
+        /// 0 = Upgrade(kind 7), 1 = Ack(status_code=None), 2 = Ack(status_code=Some(0)),
+        /// 3 = ServiceResponse(status=None).
+        envelope: u8,
+        reply: oneshot::Sender<Result<()>>,
+    },
     UpgradePhysical {
         params: Box<UpgradePhysicalParams>,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    RetireSecondary {
+        reason: String,
         reply: oneshot::Sender<Result<()>>,
     },
     Open {

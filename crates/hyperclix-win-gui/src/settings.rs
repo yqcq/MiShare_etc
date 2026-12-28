@@ -7,6 +7,64 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionPolicy {
+    /// Same-LAN connects immediately; isolated networks idle on BLE and upgrade to
+    /// concurrent Wi-Fi Direct on demand (with idle auto-downgrade back to BLE).
+    SmartPower,
+    /// Same-LAN connects immediately; isolated networks immediately upgrade to
+    /// concurrent Wi-Fi Direct in a single BLE handshake.
+    PreferDirect,
+    /// Always stay on BLE unless the user manually requests LAN/Direct.
+    BleOnly,
+}
+
+impl Default for ConnectionPolicy {
+    fn default() -> Self {
+        Self::SmartPower
+    }
+}
+
+impl ConnectionPolicy {
+    pub fn from_index(idx: i32) -> Self {
+        match idx {
+            1 => Self::PreferDirect,
+            2 => Self::BleOnly,
+            _ => Self::SmartPower,
+        }
+    }
+
+    pub fn to_index(self) -> i32 {
+        match self {
+            Self::SmartPower => 0,
+            Self::PreferDirect => 1,
+            Self::BleOnly => 2,
+        }
+    }
+}
+
+pub fn idle_timeout_from_index(idx: i32) -> u64 {
+    match idx {
+        0 => 60,
+        1 => 180,
+        2 => 300,
+        3 => 600,
+        _ => 0,
+    }
+}
+
+pub fn idle_timeout_to_index(secs: u64) -> i32 {
+    match secs {
+        60 => 0,
+        180 => 1,
+        300 => 2,
+        600 => 3,
+        0 => 4,
+        _ => 1,
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GuiSettings {
@@ -15,6 +73,8 @@ pub struct GuiSettings {
     pub auto_clipboard: bool,
     pub always_receive_mishare: bool,
     pub auto_connect: bool,
+    pub connection_policy: ConnectionPolicy,
+    pub p2p_idle_timeout_secs: u64,
     pub preferred_device_addr: String,
     pub preferred_device_name: String,
     pub hotspot_ssid: String,
@@ -30,6 +90,8 @@ impl Default for GuiSettings {
             auto_clipboard: true,
             always_receive_mishare: true,
             auto_connect: true,
+            connection_policy: ConnectionPolicy::SmartPower,
+            p2p_idle_timeout_secs: 180,
             preferred_device_addr: String::new(),
             preferred_device_name: String::new(),
             hotspot_ssid: String::new(),
@@ -95,6 +157,8 @@ mod tests {
         assert_eq!(parsed.device_name, "My PC");
         assert!(parsed.always_receive_mishare);
         assert!(parsed.auto_connect);
+        assert_eq!(parsed.connection_policy, super::ConnectionPolicy::SmartPower);
+        assert_eq!(parsed.p2p_idle_timeout_secs, 180);
         assert!(parsed.preferred_device_addr.is_empty());
         assert!(parsed.hotspot_ssid.is_empty());
     }

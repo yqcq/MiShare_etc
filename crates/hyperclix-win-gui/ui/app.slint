@@ -253,6 +253,7 @@ export component AppWindow inherits Window {
     default-font-family: "Microsoft YaHei UI";
 
     // Navigation & global status
+    in-out property <string> app-version: "0.0.0";
     in-out property <int> active-tab: 0;
     in-out property <string> status-text: "就绪";
     in-out property <int> status-level: 0; // 0=info, 1=success, 2=warning, 3=error
@@ -304,6 +305,8 @@ export component AppWindow inherits Window {
     in-out property <bool> auto-clipboard: true;
     in-out property <bool> always-receive-mishare: true;
     in-out property <bool> auto-connect: true;
+    in-out property <int> connection-policy-index: 0; // 0=SmartPower, 1=PreferDirect, 2=BleOnly
+    in-out property <int> p2p-idle-timeout-index: 1;  // 0=1m, 1=3m, 2=5m, 3=10m, 4=never
     in-out property <string> preferred-device-label: "";
     in-out property <string> hotspot-ssid: "";
     in-out property <string> device-name: "HyperClix Windows";
@@ -316,6 +319,8 @@ export component AppWindow inherits Window {
     callback connect-hotspot();
     callback connect-device(int, string); // index, "ble" | "lan"
     callback connect-manual-lan(string, string);
+    callback upgrade-to-direct();
+    callback downgrade-to-ble();
     callback disconnect();
 
     callback toggle-clipboard(bool);
@@ -338,6 +343,8 @@ export component AppWindow inherits Window {
     callback toggle-minimize-to-tray(bool);
     callback toggle-auto-clipboard(bool);
     callback toggle-auto-connect(bool);
+    callback change-connection-policy(int);
+    callback change-p2p-idle-timeout(int);
     callback clear-preferred-device();
     callback save-hotspot-ssid(string);
     callback save-device-name(string);
@@ -387,7 +394,7 @@ export component AppWindow inherits Window {
                             color: Theme.text-primary;
                         }
                         Text {
-                            text: "Windows v1.1.0-win.1";
+                            text: "Windows v" + root.app-version;
                             font-size: 10px;
                             color: Theme.text-muted;
                         }
@@ -580,7 +587,11 @@ export component AppWindow inherits Window {
                                     }
                                     Text {
                                         text: root.connected
-                                            ? ("ID: " + root.peer-id + (root.peer-endpoint != "" ? " · " + root.peer-endpoint : " · 加密 BLE 通道已就绪"))
+                                            ? ("ID: " + root.peer-id + (root.link-kind == "BLE"
+                                                ? " · BLE 省电待机"
+                                                : (root.link-kind == "Wi-Fi Direct"
+                                                    ? (" · 5G 并发直连" + (root.peer-endpoint != "" ? " · " + root.peer-endpoint : ""))
+                                                    : (" · 低功耗 LAN" + (root.peer-endpoint != "" ? " · " + root.peer-endpoint : "")))))
                                             : (root.logged-in ? "点击右上角「BLE 扫描」发现附近的手机或平板" : "请先切换到「账号」页扫码登录");
                                         font-size: 11px;
                                         color: Theme.text-secondary;
@@ -588,11 +599,26 @@ export component AppWindow inherits Window {
                                 }
                             }
 
-                            if root.connected: SubtleButton {
-                                label: "断开连接";
-                                danger: true;
-                                y: 18px;
-                                clicked => { root.disconnect(); }
+                            if root.connected: VerticalLayout {
+                                alignment: center;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    if root.link-kind == "BLE": PrimaryButton {
+                                        label: "升为高速直连";
+                                        enabled: !root.busy;
+                                        clicked => { root.upgrade-to-direct(); }
+                                    }
+                                    if root.link-kind == "Wi-Fi Direct": SubtleButton {
+                                        label: "降回 BLE 省电";
+                                        enabled: !root.busy;
+                                        clicked => { root.downgrade-to-ble(); }
+                                    }
+                                    SubtleButton {
+                                        label: "断开连接";
+                                        danger: true;
+                                        clicked => { root.disconnect(); }
+                                    }
+                                }
                             }
                             if !root.connected && !root.logged-in: PrimaryButton {
                                 label: "去登录";
@@ -684,7 +710,7 @@ export component AppWindow inherits Window {
                                         if dev.source == "BLE": VerticalLayout {
                                             alignment: center;
                                             SubtleButton {
-                                                label: "BLE → LAN";
+                                                label: "LAN / 直连";
                                                 enabled: !root.busy && root.logged-in;
                                                 clicked => { root.connect-device(idx, "lan"); }
                                             }
@@ -977,8 +1003,8 @@ export component AppWindow inherits Window {
                             spacing: 8px;
                             Text {
                                 text: !root.connected
-                                    ? "提示：请先在「设备」页通过 LAN（BLE → LAN 或 mDNS / 手动 IP）连接设备后再传输文件。"
-                                    : "提示：当前仅连接了 BLE 通道。MiShare 文件互传需要局域网 LAN 连接，请返回「设备」页使用「BLE → LAN」或手动直连。";
+                                    ? "提示：请先在「设备」页通过「LAN / 直连」（自动支持 Wi-Fi Direct）或 mDNS / 手动 IP 连接设备后再传输文件。"
+                                    : "提示：当前仅连接了 BLE 通道。MiShare 文件互传需要 LAN 或 Wi-Fi Direct 直连，请返回「设备」页点击「LAN / 直连」。";
                                 font-size: 12px;
                                 color: Theme.warning;
                                 vertical-alignment: center;
@@ -1480,11 +1506,47 @@ export component AppWindow inherits Window {
                                     VerticalLayout {
                                         spacing: 2px;
                                         Text { text: "打开软件时自动连接手机"; font-size: 13px; font-weight: 600; color: Theme.text-primary; }
-                                        Text { text: "启动后自动扫描同账号设备，优先 BLE → LAN/热点，不可用则回退 BLE"; font-size: 11px; color: Theme.text-secondary; }
+                                        Text { text: "单次 BLE 握手 + 早停扫描，优先零功耗同网 LAN，隔离网按下方策略处理"; font-size: 11px; color: Theme.text-secondary; }
                                     }
                                     Switch {
                                         checked: root.auto-connect;
                                         toggled => { root.toggle-auto-connect(self.checked); }
+                                    }
+                                }
+
+                                Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    spacing: 12px;
+                                    VerticalLayout {
+                                        spacing: 2px;
+                                        Text { text: "连接策略（功耗与体验平衡）"; font-size: 13px; font-weight: 600; color: Theme.text-primary; }
+                                        Text { text: "智能省电：隔离网待机 BLE，发文件或点按钮原地升 5G Wi-Fi Direct"; font-size: 11px; color: Theme.text-secondary; }
+                                    }
+                                    ComboBox {
+                                        width: 176px;
+                                        model: ["智能省电（按需直连）", "高速直连优先", "仅 BLE（极低功耗）"];
+                                        current-index: root.connection-policy-index;
+                                        selected => { root.change-connection-policy(self.current-index); }
+                                    }
+                                }
+
+                                Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    spacing: 12px;
+                                    VerticalLayout {
+                                        spacing: 2px;
+                                        Text { text: "Wi-Fi Direct 空闲自动降回 BLE"; font-size: 13px; font-weight: 600; color: Theme.text-primary; }
+                                        Text { text: "智能省电模式下无文件传输时自动关闭 5G 虚拟 AP，降低手机掉电"; font-size: 11px; color: Theme.text-secondary; }
+                                    }
+                                    ComboBox {
+                                        width: 130px;
+                                        model: ["1 分钟", "3 分钟", "5 分钟", "10 分钟", "不自动降级"];
+                                        current-index: root.p2p-idle-timeout-index;
+                                        selected => { root.change-p2p-idle-timeout(self.current-index); }
                                     }
                                 }
 

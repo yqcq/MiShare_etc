@@ -2,6 +2,8 @@
 pub(crate) mod auth;
 pub(crate) mod ble;
 pub mod discovery;
+#[cfg(target_os = "windows")]
+pub(crate) mod intel_pie_win;
 pub(crate) mod kcp;
 pub(crate) mod lan;
 pub(crate) mod link;

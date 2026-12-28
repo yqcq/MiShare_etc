@@ -148,6 +148,7 @@ struct PendingPhysical {
     peer: Ipv4Addr,
     previous_route: (Ipv4Addr, Ipv4Addr),
     deadline: Instant,
+    server: bool,
     introduced: bool,
     reply: oneshot::Sender<Result<()>>,
 }

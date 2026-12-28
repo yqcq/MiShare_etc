@@ -46,19 +46,56 @@ pub struct NetworkInterface {
 }
 
 fn is_excluded_lan_interface_name(name: &str) -> bool {
-    is_virtual_wifi_name(name)
-        || name.starts_with("docker")
-        || name.starts_with("br-")
-        || name.starts_with("virbr")
-        || name.starts_with("veth")
-        || name.starts_with("tun")
-        || name.starts_with("tap")
-        || name.starts_with("wg")
-        || name.starts_with("tailscale")
-        || name.starts_with("zt")
-        || name.starts_with("cni")
-        || name.starts_with("flannel")
-        || name.starts_with("podman")
+    let lower = name.trim().to_ascii_lowercase();
+    is_virtual_wifi_name(&lower)
+        || lower.starts_with("docker")
+        || lower.starts_with("br-")
+        || lower.starts_with("virbr")
+        || lower.starts_with("veth")
+        || lower.starts_with("tun")
+        || lower.starts_with("tap")
+        || lower.starts_with("wg")
+        || lower.starts_with("tailscale")
+        || lower.starts_with("zt")
+        || lower.starts_with("cni")
+        || lower.starts_with("flannel")
+        || lower.starts_with("podman")
+        || lower == "meta"
+        || lower.starts_with("meta ")
+        || lower.starts_with("metatap")
+        || [
+            "vmware",
+            "vmnet",
+            "virtualbox",
+            "vbox",
+            "vethernet",
+            "hyper-v",
+            "wsl",
+            "loopback",
+            "环回",
+            "wintun",
+            "wireguard",
+            "zerotier",
+            "tailscale",
+            "clash",
+            "mihomo",
+            "sing-box",
+            "singbox",
+            "easytier",
+            "npcap",
+            "radmin",
+            "hamachi",
+            "sangfor",
+            "openvpn",
+            "teredo",
+            "isatap",
+            "6to4",
+            "bluetooth",
+            "蓝牙",
+            "docker",
+        ]
+        .iter()
+        .any(|kw| lower.contains(kw))
 }
 
 fn is_usable_lan_ipv4(ip: Ipv4Addr) -> bool {
@@ -353,6 +390,27 @@ pub fn find_default_gateway_for_lan(
 }
 
 #[cfg(target_os = "windows")]
+fn select_windows_default_gateway(
+    routes: Vec<(Ipv4Addr, Ipv4Addr, u32)>,
+    preferred_local_ip: Option<Ipv4Addr>,
+    usable_ifaces: &[(String, Ipv4Addr, Ipv4Addr)],
+) -> Option<(Ipv4Addr, Ipv4Addr)> {
+    let filtered: Vec<(Ipv4Addr, Ipv4Addr)> = routes
+        .into_iter()
+        .filter(|(iface_ip, gw, _)| {
+            is_usable_lan_ipv4(*gw) && usable_ifaces.iter().any(|(_, ip, _)| ip == iface_ip)
+        })
+        .map(|(iface_ip, gw, _)| (iface_ip, gw))
+        .collect();
+    if let Some(pref) = preferred_local_ip
+        && let Some(&pair) = filtered.iter().find(|(l, _)| *l == pref)
+    {
+        return Some(pair);
+    }
+    filtered.into_iter().next()
+}
+
+#[cfg(target_os = "windows")]
 pub fn find_default_gateway_for_lan(
     preferred_local_ip: Option<Ipv4Addr>,
 ) -> Result<Option<(Ipv4Addr, Ipv4Addr)>> {
@@ -370,12 +428,12 @@ pub fn find_default_gateway_for_lan(
     }
     let text = String::from_utf8_lossy(&output.stdout);
     let routes = parse_windows_default_routes(&text);
-    if let Some(pref) = preferred_local_ip
-        && let Some((local, gw, _)) = routes.iter().copied().find(|(l, _, _)| *l == pref)
-    {
-        return Ok(Some((local, gw)));
-    }
-    Ok(routes.into_iter().next().map(|(local, gw, _)| (local, gw)))
+    let usable = filter_lan_candidates(raw_ipv4_interfaces()?, Path::new("/sys/class/net"));
+    Ok(select_windows_default_gateway(
+        routes,
+        preferred_local_ip,
+        &usable,
+    ))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -1049,6 +1107,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn excludes_windows_virtual_adapters_and_keeps_physical_nics() {
+        let excluded = [
+            "VMware Network Adapter VMnet1",
+            "VMware Network Adapter VMnet8",
+            "VirtualBox Host-Only Network",
+            "vEthernet (WSL)",
+            "vEthernet (Default Switch)",
+            "Hyper-V Virtual Ethernet Adapter",
+            "Loopback Pseudo-Interface 1",
+            "Clash Meta",
+            "Meta",
+            "Mihomo",
+            "ZeroTier One [abc]",
+            "Tailscale",
+            "蓝牙网络连接",
+            "Bluetooth Device (Personal Area Network)",
+            "Npcap Loopback Adapter",
+        ];
+        for name in excluded {
+            assert!(
+                is_excluded_lan_interface_name(name),
+                "expected virtual adapter to be excluded: {name}"
+            );
+        }
+
+        let kept = ["WLAN", "Wi-Fi", "以太网", "Ethernet", "USB Ethernet"];
+        for name in kept {
+            assert!(
+                !is_excluded_lan_interface_name(name),
+                "expected physical adapter to be kept: {name}"
+            );
+        }
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn parses_windows_route_print_default_gateway() {
@@ -1074,6 +1167,18 @@ Network Destination        Netmask          Gateway       Interface  Metric
                     50
                 ),
             ]
+        );
+
+        let usable = vec![
+            (
+                "WLAN".into(),
+                Ipv4Addr::new(192, 168, 1, 100),
+                Ipv4Addr::new(255, 255, 255, 0),
+            ),
+        ];
+        assert_eq!(
+            super::select_windows_default_gateway(parsed, None, &usable),
+            Some((Ipv4Addr::new(192, 168, 1, 100), Ipv4Addr::new(192, 168, 1, 1)))
         );
     }
 }

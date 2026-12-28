@@ -35,6 +35,8 @@ COMMANDS:
                                     Authenticate encrypted Lyra session over WinRT BLE (no pairing)
     connect-lan [--match <str>] [--ip <ip> --port <port>] [--local-ip <ip>] [--listen <secs>]
                                     Connect via BLE->LAN bootstrap or direct LAN KCP endpoint
+    connect-p2p [--match <str>] [-d <secs>] [--timeout <secs>] [--listen <secs>]
+                                    Connect over BLE and upgrade to concurrent Wi-Fi Direct (PC = GO, 5 GHz Ch 149)
     dump-services [--mode ble|lan] [--match <str>] [--ip <ip> --port <port>] [--local-ip <ip>]
                   [-d <secs>] [--listen <secs>] [--out <file>] [--raw-hex]
                                     Dump peer Networking DeviceInfo, all advertised services, and unknown protobuf fields
@@ -441,6 +443,72 @@ async fn cmd_connect_lan(args: &[String]) -> Result<()> {
     monitor_session(&session, listen_secs).await;
     session.close().await?;
     println!("LAN session closed cleanly.");
+    Ok(())
+}
+
+async fn cmd_connect_p2p(args: &[String]) -> Result<()> {
+    let listen_secs: u64 = flag_value(args, "--listen")
+        .unwrap_or_else(|| "10".into())
+        .parse()?;
+    let timeout_secs: u64 = flag_value(args, "--timeout")
+        .unwrap_or_else(|| "20".into())
+        .parse()?;
+    let duration_secs: u64 = flag_value(args, "-d")
+        .or_else(|| flag_value(args, "--duration"))
+        .unwrap_or_else(|| "8".into())
+        .parse()?;
+    let query = flag_value(args, "--match");
+
+    let (record, account) = require_active_account().await?;
+    println!(
+        "Scanning WinRT BLE for {}s using account {}...",
+        duration_secs, record.id
+    );
+    let mut scanner = NearbyScanner::start(
+        &account,
+        NearbyOptions {
+            adapter: None,
+            duration: Duration::from_secs(duration_secs),
+        },
+    )
+    .await?;
+    let devices = scanner.wait().await?;
+    let Some(target) = pick_ble_device(&devices, query.as_deref()) else {
+        bail!(
+            "No matching Xiaomi/Lyra BLE device found (saw {} device(s))",
+            devices.len()
+        );
+    };
+
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let upgrader = hyperclix_core::proximity::UpgradeClient::new("").await?;
+    let mut options = default_options();
+    options.wifi_capabilities = Some(upgrader.capabilities());
+    options.p2p_device_address = Some(upgrader.address().to_owned());
+    println!(
+        "Connecting BLE to {} ({}, same_account={:?}) with p2p_go caps (mac={})...",
+        target.name,
+        target.address,
+        target.advertisement.same_account,
+        upgrader.address()
+    );
+    let session = Session::connect_ble(&account, target, options, cancel_rx.clone()).await?;
+    println!("BLE online! Starting concurrent Wi-Fi Direct GO upgrade (timeout={timeout_secs}s)...");
+    if let Err(err) = upgrader
+        .upgrade_as_go(&session, Duration::from_secs(timeout_secs), cancel_rx)
+        .await
+    {
+        let _ = session.close().await;
+        return Err(err);
+    }
+    println!(
+        "Wi-Fi Direct GO upgrade succeeded! state={:?} link_kind={:?}",
+        session.state(),
+        session.link_kind()
+    );
+    monitor_session(&session, listen_secs).await;
+    session.close().await?;
+    println!("P2P session closed cleanly.");
     Ok(())
 }
 
@@ -1136,6 +1204,919 @@ async fn cmd_recv_file(args: &[String]) -> Result<()> {
     result
 }
 
+async fn cmd_probe_p2p(args: &[String]) -> Result<()> {
+    use hyperclix_core::protocol::wire::lyra as pb;
+    use prost::Message as _;
+
+    let role = flag_value(args, "--role").unwrap_or_else(|| "gc".into());
+    if role == "broadcast-go" {
+        let ssid = flag_value(args, "--ssid").unwrap_or_else(|| "DIRECT-HC-TEST".into());
+        let go_mode = flag_value(args, "--go-mode").unwrap_or_else(|| "wfd-intensive".into());
+        let pass = flag_value(args, "--pass");
+        let hold_secs: u64 = flag_value(args, "--hold")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(20);
+        println!(
+            "Starting WinRT concurrent GO broadcast: mode={go_mode} ssid={ssid} hold={hold_secs}s..."
+        );
+        let mut go = if let Some(pw) = pass {
+            hyperclix_core::proximity::WinDirectGo::start_with_mode_and_password(
+                &go_mode,
+                ssid,
+                pw,
+                Duration::from_secs(10),
+            )
+            .await?
+        } else {
+            hyperclix_core::proximity::WinDirectGo::start_with_mode(
+                &go_mode,
+                Some(ssid),
+                Duration::from_secs(10),
+            )
+            .await?
+        };
+        println!(
+            "BROADCASTING ssid={} local_ip={} op_ch={:?} (holding {}s, WiFiDirectConnectionListener active)...",
+            go.ssid(),
+            go.local_ip(),
+            go.operating_channel(),
+            hold_secs
+        );
+        let mut last_reqs = 0usize;
+        for sec in 1..=hold_secs {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let reqs = go.connection_requests();
+            if reqs != last_reqs {
+                println!(
+                    "  [{sec}s] ConnectionRequested count={reqs} connected={}",
+                    go.connected_devices()
+                );
+                last_reqs = reqs;
+            }
+        }
+        println!(
+            "Stopping broadcast (total ConnectionRequested={}, connected={})",
+            go.connection_requests(),
+            go.connected_devices()
+        );
+        go.stop();
+        return Ok(());
+    }
+
+    let mac = match flag_value(args, "--mac") {
+        Some(m) => m,
+        None => hyperclix_core::proximity::UpgradeClient::new("")
+            .await
+            .map(|u| u.address().to_owned())
+            .unwrap_or_default(),
+    };
+    let (record, account) = require_active_account().await?;
+    let query = flag_value(args, "--match");
+    let duration_secs: u64 = flag_value(args, "-d")
+        .or_else(|| flag_value(args, "--duration"))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8);
+
+    // Match advertised WifiCapabilities to the role we are probing.
+    let (caps_flags, can_be_server, can_be_client, role_entries) = match role.as_str() {
+        "gc" => (
+            (1 << 6) | (1 << 11) | (1 << 12) | (1 << 22),
+            None,
+            Some(1u64),
+            vec![pb::P2pRolePairInfo {
+                role_pair_type: Some(1),
+                can_be_server: None,
+                can_be_client: Some(1),
+                c_link_client_type: Some(0x20),
+                c_link_server_type: Some(1),
+                s_link_client_type: Some(0x20),
+                s_link_server_type: Some(1),
+            }],
+        ),
+        "go" => (
+            (1 << 6) | (1 << 11) | (1 << 12) | (1 << 21),
+            Some(1u64),
+            None,
+            vec![
+                pb::P2pRolePairInfo {
+                    role_pair_type: Some(2),
+                    can_be_server: Some(1),
+                    can_be_client: None,
+                    c_link_client_type: Some(0x20),
+                    c_link_server_type: Some(1),
+                    s_link_client_type: Some(0x20),
+                    s_link_server_type: Some(1),
+                },
+                pb::P2pRolePairInfo {
+                    role_pair_type: Some(6),
+                    can_be_server: Some(1),
+                    can_be_client: None,
+                    c_link_client_type: Some(0x20),
+                    c_link_server_type: Some(1),
+                    s_link_client_type: Some(0x20),
+                    s_link_server_type: Some(1),
+                },
+            ],
+        ),
+        "both" => (
+            (1 << 6) | (1 << 11) | (1 << 12) | (1 << 21) | (1 << 22),
+            Some(1u64),
+            Some(1u64),
+            vec![
+                pb::P2pRolePairInfo {
+                    role_pair_type: Some(2),
+                    can_be_server: Some(1),
+                    can_be_client: None,
+                    c_link_client_type: Some(0x20),
+                    c_link_server_type: Some(1),
+                    s_link_client_type: Some(0x20),
+                    s_link_server_type: Some(1),
+                },
+                pb::P2pRolePairInfo {
+                    role_pair_type: Some(1),
+                    can_be_server: None,
+                    can_be_client: Some(1),
+                    c_link_client_type: Some(0x20),
+                    c_link_server_type: Some(1),
+                    s_link_client_type: Some(0x20),
+                    s_link_server_type: Some(1),
+                },
+            ],
+        ),
+        "server-go" => (
+            (1 << 6) | (1 << 11) | (1 << 12) | (1 << 21),
+            Some(1u64),
+            None,
+            vec![pb::P2pRolePairInfo {
+                role_pair_type: Some(2),
+                can_be_server: Some(1),
+                can_be_client: None,
+                c_link_client_type: Some(0x20),
+                c_link_server_type: Some(1),
+                s_link_client_type: Some(0x20),
+                s_link_server_type: Some(1),
+            }],
+        ),
+        "matrix" => (
+            (1 << 6) | (1 << 11) | (1 << 12) | (1 << 21) | (1 << 22),
+            None,
+            None,
+            Vec::new(),
+        ),
+        "test-go" | "test-go-matrix" | "test-sr-matrix" | "broadcast-go" => (
+            (1 << 6) | (1 << 11) | (1 << 12) | (1 << 21),
+            Some(1u64),
+            None,
+            Vec::new(),
+        ),
+        other => bail!("unknown --role `{other}` (expected gc|go|both|server-go|matrix|test-go|test-go-matrix|test-sr-matrix|broadcast-go)"),
+    };
+
+    let caps_flags = flag_value(args, "--caps")
+        .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+        .unwrap_or(caps_flags);
+
+    let role_mask = role_entries
+        .iter()
+        .fold(0u64, |acc, e| acc | e.role_pair_type.unwrap_or(0));
+
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let mut scanner = NearbyScanner::start(
+        &account,
+        NearbyOptions {
+            adapter: None,
+            duration: Duration::from_secs(duration_secs),
+        },
+    )
+    .await?;
+    let devices = scanner.wait().await?;
+    let Some(target) = pick_ble_device(&devices, query.as_deref()) else {
+        bail!("No matching BLE device found");
+    };
+    println!(
+        "Probing P2P role={role} (caps=0x{caps_flags:08x}, mac={mac}) on {} (account={})...",
+        target.name, record.id
+    );
+    let mut opts = default_options();
+    opts.p2p_device_address = Some(mac.clone());
+    // Match advertised WifiCapabilities to the role we are probing.
+    opts.wifi_capabilities = Some(hyperclix_core::WifiCapabilities::from_flags(caps_flags));
+    let session = Session::connect_ble(&account, target, opts, cancel_rx).await?;
+
+    if role == "test-sr-matrix" {
+        let ch: u32 = flag_value(args, "--channel")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(36);
+        let wait_secs: u64 = flag_value(args, "--wait")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(12);
+        println!("Starting WinRT concurrent Wi-Fi Direct GO for SR matrix (ch={ch}, wait={wait_secs}s)...");
+        let mut go = hyperclix_core::proximity::WinDirectGo::start(Duration::from_secs(10)).await?;
+        let local_ip = go.local_ip();
+        let udp = tokio::net::UdpSocket::bind((local_ip, 0)).await?;
+        let kcp_port = udp.local_addr()?.port();
+        println!("GO ready: {local_ip}:{kcp_port} ssid={}", go.ssid());
+
+        let query_frame = pb::LinkUpgradeFrame {
+            upgrade_type: Some(2),
+            server_query: Some(pb::ServerQuery {
+                config: Some(pb::ClientConfig {
+                    medium: Some(0x20),
+                    address: Some(mac.clone()),
+                }),
+                can_be_server: Some(1),
+                can_be_client: None,
+                flag4: None,
+                roles: Some(pb::P2pRolePairs {
+                    medium: Some(0x20),
+                    role_pair_types: Some(0x20),
+                    entries: vec![pb::P2pRolePairInfo {
+                        role_pair_type: Some(2),
+                        can_be_server: Some(1),
+                        can_be_client: None,
+                        c_link_client_type: Some(0x20),
+                        c_link_server_type: Some(1),
+                        s_link_client_type: Some(0x20),
+                        s_link_server_type: Some(1),
+                    }],
+                }),
+            }),
+            ..Default::default()
+        }
+        .encode_to_vec();
+
+        // (name, env, rpt, cbs, full_links, channel, empty_id, smac)
+        let cases: Vec<(&str, u8, u64, Option<u64>, bool, u32, bool, &str)> = vec![
+            ("ack_none_t1_cbs5_ch36_cmp", 1, 1, Some(5), false, ch, true, &mac),
+            ("sr_v0_t1_cbs5_nolink_empty_ch36", 3, 1, Some(5), false, ch, true, &mac),
+            ("sr_v0_t1_cbs5_nolink_empty_ch0", 3, 1, Some(5), false, 0, true, &mac),
+            ("sr_v0_t1_cbs5_full_short_ch36", 3, 1, Some(5), true, ch, false, &mac),
+            ("sr_v0_t2_cbs1_full_empty_ch36", 3, 2, Some(1), true, ch, true, &mac),
+            ("sr_v1_t1_cbs5_nolink_empty_ch36", 4, 1, Some(5), false, ch, true, &mac),
+            ("sr_v0_t1_cbs5_nolink_empty_mac_ch36", 3, 1, Some(5), false, ch, true, ""),
+            ("upg_t1_cbs5_nolink_empty_ch36", 0, 1, Some(5), false, ch, true, &mac),
+        ];
+
+        let mut buf = [0u8; 2048];
+        for (name, envelope, rpt, cbs, full_links, case_ch, empty_id, smac) in cases {
+            let Ok((full, _)) = session
+                .probe_link_upgrade_query_open(&query_frame, Duration::from_secs(12), true)
+                .await
+            else {
+                println!("  [QUERY_FAIL] {name}");
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                continue;
+            };
+            let sa = pb::LinkUpgradeFrame {
+                upgrade_type: Some(1),
+                server_available: Some(pb::ServerAvailable {
+                    config: Some(pb::MediumConfig {
+                        medium: Some(0x20),
+                        lan_kcp: None,
+                        wifi: Some(pb::WifiGroupConfig {
+                            ssid: Some(go.ssid().to_owned()),
+                            password: Some(go.password().to_owned()),
+                            channel: Some(case_ch),
+                            kcp: Some(pb::KcpEndpoint {
+                                ip: Some(local_ip.to_string()),
+                                port: Some(u32::from(kcp_port)),
+                            }),
+                            client_ip: None,
+                            server_mac: Some(smac.to_owned()),
+                        }),
+                    }),
+                    server_id: if empty_id {
+                        Some(Vec::new())
+                    } else {
+                        Some(account.short_id().into_bytes())
+                    },
+                    roles: Some(pb::P2pRolePairs {
+                        medium: Some(0x20),
+                        role_pair_types: Some(0x20),
+                        entries: vec![pb::P2pRolePairInfo {
+                            role_pair_type: Some(rpt),
+                            can_be_server: cbs,
+                            can_be_client: None,
+                            c_link_client_type: full_links.then_some(0x20),
+                            c_link_server_type: full_links.then_some(1),
+                            s_link_client_type: full_links.then_some(0x20),
+                            s_link_server_type: full_links.then_some(1),
+                        }],
+                    }),
+                }),
+                ..Default::default()
+            }
+            .encode_to_vec();
+
+            let reqs_before = go.connection_requests();
+            let mut events = session.events();
+            let t0 = std::time::Instant::now();
+            if let Err(e) = session.send_link_upgrade_frame(full, &sa, envelope).await {
+                println!("  [SEND_FAIL] {name}: {e:#}");
+                let _ = session.cancel_upgrade_logical(full).await;
+                continue;
+            }
+            let deadline = tokio::time::sleep(Duration::from_secs(wait_secs));
+            tokio::pin!(deadline);
+            let mut outcome = format!("timeout_{wait_secs}s");
+            loop {
+                tokio::select! {
+                    _ = &mut deadline => break,
+                    Ok((n, addr)) = udp.recv_from(&mut buf) => {
+                        outcome = format!("UDP_RX!!! {n}B from {addr} in {}ms", t0.elapsed().as_millis());
+                        break;
+                    }
+                    ev = events.recv() => match ev {
+                        Ok(SessionEvent::LinkUpgrade { full: ev_f, frame: f, .. }) if ev_f == full => {
+                            outcome = format!("BLE_UPGRADE len={} in {}ms", f.len(), t0.elapsed().as_millis());
+                            break;
+                        }
+                        Ok(SessionEvent::LinkUpgradeFailed { full: ev_f, reason }) if ev_f == full => {
+                            outcome = format!("BLE_FAIL({reason}) in {}ms", t0.elapsed().as_millis());
+                            break;
+                        }
+                        Ok(SessionEvent::Disconnected(r)) => {
+                            outcome = format!("DISC({r})");
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let reqs_delta = go.connection_requests().saturating_sub(reqs_before);
+            println!(
+                "  [{name}] => {outcome} (wfd_req+={reqs_delta}, connected={})",
+                go.connected_devices()
+            );
+            let _ = session.cancel_upgrade_logical(full).await;
+            if outcome.starts_with("UDP_RX")
+                || outcome.starts_with("BLE_UPGRADE")
+                || reqs_delta > 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        let _ = session.close().await;
+        go.stop();
+        return Ok(());
+    }
+
+    if role == "test-go-matrix" {
+        let custom_ssid = flag_value(args, "--ssid");
+        let wait_secs: u64 = flag_value(args, "--wait")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        println!("Starting WinRT concurrent Wi-Fi Direct GO for matrix (listener active)...");
+        let mut go = match custom_ssid {
+            Some(ssid) => {
+                hyperclix_core::proximity::WinDirectGo::start_with_ssid(
+                    ssid,
+                    Duration::from_secs(10),
+                )
+                .await?
+            }
+            None => hyperclix_core::proximity::WinDirectGo::start(Duration::from_secs(10)).await?,
+        };
+        let local_ip = go.local_ip();
+        let udp = tokio::net::UdpSocket::bind((local_ip, 0)).await?;
+        let kcp_port = udp.local_addr()?.port();
+        println!("GO ready: {local_ip}:{kcp_port} ssid={}", go.ssid());
+
+        let query_frame = pb::LinkUpgradeFrame {
+            upgrade_type: Some(2),
+            server_query: Some(pb::ServerQuery {
+                config: Some(pb::ClientConfig {
+                    medium: Some(0x20),
+                    address: Some(mac.clone()),
+                }),
+                can_be_server: Some(1),
+                can_be_client: None,
+                flag4: None,
+                roles: Some(pb::P2pRolePairs {
+                    medium: Some(0x20),
+                    role_pair_types: Some(0x20),
+                    entries: vec![pb::P2pRolePairInfo {
+                        role_pair_type: Some(2),
+                        can_be_server: Some(1),
+                        can_be_client: None,
+                        c_link_client_type: Some(0x20),
+                        c_link_server_type: Some(1),
+                        s_link_client_type: Some(0x20),
+                        s_link_server_type: Some(1),
+                    }],
+                }),
+            }),
+            ..Default::default()
+        }
+        .encode_to_vec();
+
+        // (name, envelope, rpts_mask, rpt, cbs, cbc, full_links, ch, empty_id)
+        // envelope: 0=Upgrade, 1=Ack(status_code=None), 2=Ack(status_code=Some(0)), 3=ServiceResponse(status=None)
+        let cases: Vec<(
+            &str,
+            u8,
+            u64,
+            u64,
+            Option<u64>,
+            Option<u64>,
+            bool,
+            u32,
+            bool,
+        )> = vec![
+            // Primary focus: Ack(status_code=None) + full P2pRolePairInfo links
+            ("ack_none_full_t2_cbs1_rpts20", 1, 0x20, 2, Some(1), None, true, 0, false),
+            ("ack_none_full_t2_cbs5_rpts20", 1, 0x20, 2, Some(5), None, true, 0, false),
+            ("ack_none_full_t1_cbs5_rpts20", 1, 0x20, 1, Some(5), None, true, 0, false),
+            ("ack_none_full_t1_cbs1_cbc1_rpts1", 1, 1, 1, Some(1), Some(1), true, 0, false),
+            ("ack_none_full_t2_cbs1_rpts2", 1, 2, 2, Some(1), None, true, 0, false),
+            ("ack_none_full_t6_cbs5_rpts20", 1, 0x20, 6, Some(5), None, true, 0, false),
+            ("ack_none_full_t2_cbs5_ch44", 1, 0x20, 2, Some(5), None, true, 44, false),
+            ("ack_none_full_t1_cbs5_ch44", 1, 0x20, 1, Some(5), None, true, 44, false),
+            ("ack_none_nolink_t1_cbs5", 1, 0x20, 1, Some(5), None, false, 0, false),
+            // Envelope variants with full links
+            ("upg_full_t2_cbs1_rpts20", 0, 0x20, 2, Some(1), None, true, 0, false),
+            ("upg_full_t1_cbs5_rpts20", 0, 0x20, 1, Some(5), None, true, 0, false),
+            ("sr_full_t2_cbs1_rpts20", 3, 0x20, 2, Some(1), None, true, 0, false),
+            ("sr_full_t1_cbs5_rpts20", 3, 0x20, 1, Some(5), None, true, 0, false),
+            ("ack_zero_full_t2_cbs5_rpts20", 2, 0x20, 2, Some(5), None, true, 0, false),
+            ("ack_none_full_t2_nocbs_cbc1", 1, 0x20, 2, None, Some(1), true, 0, false),
+            ("ack_none_full_t1_emptyid", 1, 0x20, 1, Some(5), None, true, 0, true),
+        ];
+
+        let mut buf = [0u8; 2048];
+        for (name, envelope, rpts_mask, rpt, cbs, cbc, full_links, ch, empty_id) in cases {
+            let Ok((full, _)) = session
+                .probe_link_upgrade_query_open(&query_frame, Duration::from_secs(5), true)
+                .await
+            else {
+                println!("  [QUERY_FAIL] {name}");
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                continue;
+            };
+            let sa = pb::LinkUpgradeFrame {
+                upgrade_type: Some(1),
+                server_available: Some(pb::ServerAvailable {
+                    config: Some(pb::MediumConfig {
+                        medium: Some(0x20),
+                        lan_kcp: None,
+                        wifi: Some(pb::WifiGroupConfig {
+                            ssid: Some(go.ssid().to_owned()),
+                            password: Some(go.password().to_owned()),
+                            channel: Some(ch),
+                            kcp: Some(pb::KcpEndpoint {
+                                ip: Some(local_ip.to_string()),
+                                port: Some(u32::from(kcp_port)),
+                            }),
+                            client_ip: None,
+                            server_mac: Some(mac.clone()),
+                        }),
+                    }),
+                    server_id: if empty_id {
+                        Some(Vec::new())
+                    } else {
+                        Some(account.short_id().into_bytes())
+                    },
+                    roles: Some(pb::P2pRolePairs {
+                        medium: Some(0x20),
+                        role_pair_types: Some(rpts_mask),
+                        entries: vec![pb::P2pRolePairInfo {
+                            role_pair_type: Some(rpt),
+                            can_be_server: cbs,
+                            can_be_client: cbc,
+                            c_link_client_type: full_links.then_some(0x20),
+                            c_link_server_type: full_links.then_some(1),
+                            s_link_client_type: full_links.then_some(0x20),
+                            s_link_server_type: full_links.then_some(1),
+                        }],
+                    }),
+                }),
+                ..Default::default()
+            }
+            .encode_to_vec();
+
+            let reqs_before = go.connection_requests();
+            let mut events = session.events();
+            let t0 = std::time::Instant::now();
+            if let Err(e) = session.send_link_upgrade_frame(full, &sa, envelope).await {
+                println!("  [SEND_FAIL] {name}: {e:#}");
+                let _ = session.cancel_upgrade_logical(full).await;
+                continue;
+            }
+            let deadline = tokio::time::sleep(Duration::from_secs(wait_secs));
+            tokio::pin!(deadline);
+            let mut outcome = format!("timeout_{wait_secs}s");
+            loop {
+                tokio::select! {
+                    _ = &mut deadline => break,
+                    Ok((n, addr)) = udp.recv_from(&mut buf) => {
+                        outcome = format!("UDP_RX!!! {n}B from {addr} in {}ms", t0.elapsed().as_millis());
+                        break;
+                    }
+                    ev = events.recv() => match ev {
+                        Ok(SessionEvent::LinkUpgrade { full: ev_f, frame: f, .. }) if ev_f == full => {
+                            outcome = format!("BLE_UPGRADE len={} in {}ms", f.len(), t0.elapsed().as_millis());
+                            break;
+                        }
+                        Ok(SessionEvent::LinkUpgradeFailed { full: ev_f, reason }) if ev_f == full => {
+                            outcome = format!("BLE_FAIL({reason}) in {}ms", t0.elapsed().as_millis());
+                            break;
+                        }
+                        Ok(SessionEvent::Disconnected(r)) => {
+                            outcome = format!("DISC({r})");
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let reqs_delta = go.connection_requests().saturating_sub(reqs_before);
+            println!(
+                "  [{name}] => {outcome} (wfd_req+={reqs_delta}, connected={})",
+                go.connected_devices()
+            );
+            let _ = session.cancel_upgrade_logical(full).await;
+            if outcome.starts_with("UDP_RX")
+                || outcome.starts_with("BLE_UPGRADE")
+                || reqs_delta > 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        let _ = session.close().await;
+        go.stop();
+        return Ok(());
+    }
+
+    if role == "test-go" {
+        let reply_kind = flag_value(args, "--reply-kind").unwrap_or_else(|| "ack-none".into());
+        let channel: u32 = flag_value(args, "--channel")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(36);
+        let timeout_secs: u64 = flag_value(args, "--timeout")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(30);
+        let client_ip = flag_value(args, "--client-ip");
+        let empty_id = args.iter().any(|a| a == "--empty-id");
+        let rpt: u64 = flag_value(args, "--rpt")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(2);
+        let cbs: u64 = flag_value(args, "--cbs")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1);
+        let envelope: u8 = match reply_kind.as_str() {
+            "ack-none" => 1,
+            "ack" | "ack-zero" => 2,
+            "sr" | "service-response" => 3,
+            "sr-v1" => 4,
+            _ => 0,
+        };
+        let custom_ssid = flag_value(args, "--ssid");
+        let go_mode = flag_value(args, "--go-mode").unwrap_or_else(|| "wfd-intensive".into());
+
+        println!(
+            "Starting WinRT concurrent GO (go_mode={go_mode}, ch={channel}, timeout={timeout_secs}s, rpt={rpt}, cbs={cbs}, empty_id={empty_id}, client_ip={client_ip:?})..."
+        );
+        let mut go = hyperclix_core::proximity::WinDirectGo::start_with_mode(
+            &go_mode,
+            custom_ssid,
+            Duration::from_secs(10),
+        )
+        .await?;
+        let local_ip = go.local_ip();
+        let effective_channel = go.operating_channel().map(u32::from).unwrap_or(channel);
+        let udp = tokio::net::UdpSocket::bind((local_ip, 0)).await?;
+        let kcp_port = udp.local_addr()?.port();
+        println!(
+            "GO ready: local={local_ip}:{kcp_port} ssid={} channel={effective_channel} (requested={channel}) mac={mac}",
+            go.ssid()
+        );
+
+        let query_frame = pb::LinkUpgradeFrame {
+            upgrade_type: Some(2),
+            server_query: Some(pb::ServerQuery {
+                config: Some(pb::ClientConfig {
+                    medium: Some(0x20),
+                    address: Some(mac.clone()),
+                }),
+                can_be_server: Some(1),
+                can_be_client: None,
+                flag4: None,
+                roles: Some(pb::P2pRolePairs {
+                    medium: Some(0x20),
+                    role_pair_types: Some(0x20),
+                    entries: vec![pb::P2pRolePairInfo {
+                        role_pair_type: Some(2),
+                        can_be_server: Some(1),
+                        can_be_client: None,
+                        c_link_client_type: Some(0x20),
+                        c_link_server_type: Some(1),
+                        s_link_client_type: Some(0x20),
+                        s_link_server_type: Some(1),
+                    }],
+                }),
+            }),
+            ..Default::default()
+        }
+        .encode_to_vec();
+
+        let (full, reply) = session
+            .probe_link_upgrade_query_open(
+                &query_frame,
+                Duration::from_secs(timeout_secs),
+                true,
+            )
+            .await?;
+        println!("Phone replied to GO query (full={full}, {} bytes)", reply.len());
+
+        let sa = pb::LinkUpgradeFrame {
+            upgrade_type: Some(1),
+            server_available: Some(pb::ServerAvailable {
+                config: Some(pb::MediumConfig {
+                    medium: Some(0x20),
+                    lan_kcp: None,
+                    wifi: Some(pb::WifiGroupConfig {
+                        ssid: Some(go.ssid().to_owned()),
+                        password: Some(go.password().to_owned()),
+                        channel: Some(effective_channel),
+                        kcp: Some(pb::KcpEndpoint {
+                            ip: Some(local_ip.to_string()),
+                            port: Some(u32::from(kcp_port)),
+                        }),
+                        client_ip,
+                        server_mac: Some(mac.clone()),
+                    }),
+                }),
+                server_id: if empty_id {
+                    Some(Vec::new())
+                } else {
+                    Some(account.short_id().into_bytes())
+                },
+                roles: Some(pb::P2pRolePairs {
+                    medium: Some(0x20),
+                    role_pair_types: Some(0x20),
+                    entries: vec![pb::P2pRolePairInfo {
+                        role_pair_type: Some(rpt),
+                        can_be_server: Some(cbs),
+                        can_be_client: None,
+                        c_link_client_type: Some(0x20),
+                        c_link_server_type: Some(1),
+                        s_link_client_type: Some(0x20),
+                        s_link_server_type: Some(1),
+                    }],
+                }),
+            }),
+            ..Default::default()
+        }
+        .encode_to_vec();
+
+        let mut events = session.events();
+        let t0 = std::time::Instant::now();
+        println!("Sending ServerAvailable (envelope={envelope}/{reply_kind}) on full={full}...");
+        session.send_link_upgrade_frame(full, &sa, envelope).await?;
+
+        let mut buf = [0u8; 2048];
+        let deadline = tokio::time::sleep(Duration::from_secs(timeout_secs + 3));
+        tokio::pin!(deadline);
+        let mut got_udp = false;
+        let mut last_reqs = 0usize;
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tokio::select! {
+                _ = &mut deadline => {
+                    println!("Finished {}s wait (got_udp={got_udp}, wfd_reqs={})", timeout_secs + 3, go.connection_requests());
+                    break;
+                }
+                _ = tick.tick() => {
+                    let reqs = go.connection_requests();
+                    if reqs != last_reqs {
+                        println!("  [{}ms] WFD ConnectionRequested={reqs} connected={}", t0.elapsed().as_millis(), go.connected_devices());
+                        last_reqs = reqs;
+                    }
+                }
+                res = udp.recv_from(&mut buf) => match res {
+                    Ok((n, addr)) => {
+                        got_udp = true;
+                        println!("  [UDP RX!!!] {}ms {n} bytes from {addr}", t0.elapsed().as_millis());
+                        if n >= 8 {
+                            println!("  hdr={:02x?}", &buf[..n.min(32)]);
+                        }
+                    }
+                    Err(e) => {
+                        println!("  [UDP ERR] {e}");
+                        break;
+                    }
+                },
+                ev = events.recv() => match ev {
+                    Ok(SessionEvent::LinkUpgrade { full: ev_f, frame: f, .. }) if ev_f == full => {
+                        println!("  [BLE LinkUpgrade] {}ms full={ev_f} len={}", t0.elapsed().as_millis(), f.len());
+                    }
+                    Ok(SessionEvent::LinkUpgradeFailed { full: ev_f, reason }) if ev_f == full => {
+                        println!("  [BLE LinkUpgradeFailed] {}ms {reason}", t0.elapsed().as_millis());
+                        break;
+                    }
+                    Ok(SessionEvent::Disconnected(r)) => {
+                        println!("  [BLE Disconnected] {r}");
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let _ = session.cancel_upgrade_logical(full).await;
+        let _ = session.close().await;
+        go.stop();
+        return Ok(());
+    }
+
+    if role == "matrix" {
+        let mk_query = |cbs: Option<u64>, cbc: Option<u64>, flag4: Option<u64>, roles: Option<pb::P2pRolePairs>| {
+            pb::LinkUpgradeFrame {
+                upgrade_type: Some(2),
+                server_query: Some(pb::ServerQuery {
+                    config: Some(pb::ClientConfig {
+                        medium: Some(0x20),
+                        address: Some(mac.clone()),
+                    }),
+                    can_be_server: cbs,
+                    can_be_client: cbc,
+                    flag4,
+                    roles,
+                }),
+                ..Default::default()
+            }
+            .encode_to_vec()
+        };
+        let mk_role = |t: u64, cbs: Option<u64>, cbc: Option<u64>, full_links: bool| pb::P2pRolePairInfo {
+            role_pair_type: Some(t),
+            can_be_server: cbs,
+            can_be_client: cbc,
+            c_link_client_type: full_links.then_some(0x20),
+            c_link_server_type: full_links.then_some(1),
+            s_link_client_type: full_links.then_some(0x20),
+            s_link_server_type: full_links.then_some(1),
+        };
+        let mk_roles = |types: u64, entries: Vec<pb::P2pRolePairInfo>| pb::P2pRolePairs {
+            medium: Some(0x20),
+            role_pair_types: Some(types),
+            entries,
+        };
+        let mk_sa = |roles: Option<pb::P2pRolePairs>| {
+            pb::LinkUpgradeFrame {
+                upgrade_type: Some(1),
+                server_available: Some(pb::ServerAvailable {
+                    config: Some(pb::MediumConfig {
+                        medium: Some(0x20),
+                        lan_kcp: None,
+                        wifi: Some(pb::WifiGroupConfig {
+                            ssid: Some("DIRECT-HC-Test".into()),
+                            password: Some("HyperClix1".into()),
+                            channel: Some(44),
+                            kcp: Some(pb::KcpEndpoint {
+                                ip: Some("192.168.137.1".into()),
+                                port: Some(55852),
+                            }),
+                            client_ip: None,
+                            server_mac: Some(mac.clone()),
+                        }),
+                    }),
+                    server_id: Some(account.short_id().into_bytes()),
+                    roles,
+                }),
+                ..Default::default()
+            }
+            .encode_to_vec()
+        };
+
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("f_none_t2_cbs1_full_m20", mk_query(Some(1), None, None, Some(mk_roles(0x20, vec![mk_role(2, Some(1), None, true)])))),
+            ("f_none_no_roles", mk_query(Some(1), None, None, None)),
+        ];
+
+        println!("=== Running {} P2P matrix probes ===", cases.len());
+        for (name, frame) in cases {
+            match session.probe_link_upgrade_query(&frame, Duration::from_secs(4)).await {
+                Ok((_, reply)) => match pb::LinkUpgradeFrame::decode(reply.as_slice()) {
+                    Ok(p) => {
+                        let role_s = p.server_available.as_ref().and_then(|a| a.roles.as_ref()).map(|r| format!("{r:?}")).unwrap_or_default();
+                        let ch_s = p.server_available.as_ref().and_then(|a| a.config.as_ref()).and_then(|c| c.wifi.as_ref()).map(|w| format!("ch={:?} ip={:?} mac={:?}", w.channel, w.kcp, w.server_mac)).unwrap_or_default();
+                        println!("  [OK] {name}: type={:?} {role_s} {ch_s} sq={:?}", p.upgrade_type, p.server_query);
+                    }
+                    Err(e) => println!("  [DEC_ERR] {name}: {e}"),
+                },
+                Err(e) => println!("  [FAIL] {name}: {e:#}"),
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let _ = session.close().await;
+        return Ok(());
+    }
+
+    let frame = if role == "server-go" {
+        pb::LinkUpgradeFrame {
+            upgrade_type: Some(1),
+            server_available: Some(pb::ServerAvailable {
+                config: Some(pb::MediumConfig {
+                    medium: Some(0x20),
+                    lan_kcp: None,
+                    wifi: Some(pb::WifiGroupConfig {
+                        ssid: Some("DIRECT-HC-Test".into()),
+                        password: Some("HyperClix1".into()),
+                        channel: Some(44),
+                        kcp: Some(pb::KcpEndpoint {
+                            ip: Some("192.168.137.1".into()),
+                            port: Some(55852),
+                        }),
+                        client_ip: None,
+                        server_mac: Some(mac),
+                    }),
+                }),
+                server_id: Some(account.short_id().into_bytes()),
+                roles: Some(pb::P2pRolePairs {
+                    medium: Some(0x20),
+                    role_pair_types: Some(1),
+                    entries: vec![pb::P2pRolePairInfo {
+                        role_pair_type: Some(1),
+                        can_be_server: Some(5),
+                        can_be_client: None,
+                        c_link_client_type: None,
+                        c_link_server_type: None,
+                        s_link_client_type: None,
+                        s_link_server_type: None,
+                    }],
+                }),
+            }),
+            ..Default::default()
+        }
+        .encode_to_vec()
+    } else {
+        pb::LinkUpgradeFrame {
+            upgrade_type: Some(2),
+            server_query: Some(pb::ServerQuery {
+                config: Some(pb::ClientConfig {
+                    medium: Some(0x20),
+                    address: Some(mac),
+                }),
+                can_be_server,
+                can_be_client,
+                flag4: Some(1),
+                roles: Some(pb::P2pRolePairs {
+                    medium: Some(0x20),
+                    role_pair_types: Some(role_mask),
+                    entries: role_entries,
+                }),
+            }),
+            ..Default::default()
+        }
+        .encode_to_vec()
+    };
+
+    match session
+        .probe_link_upgrade_query(&frame, Duration::from_secs(12))
+        .await
+    {
+        Ok((full, reply)) => {
+            println!("=== Received LinkUpgrade frame (full={full}, {} bytes) ===", reply.len());
+            match pb::LinkUpgradeFrame::decode(reply.as_slice()) {
+                Ok(parsed) => {
+                    println!("  upgrade_type: {:?}", parsed.upgrade_type);
+                    if let Some(av) = parsed.server_available {
+                        println!("  server_id len: {}", av.server_id.as_ref().map(|v| v.len()).unwrap_or(0));
+                        if let Some(roles) = av.roles {
+                            println!("  roles: medium={:?} types={:?} entries={:?}", roles.medium, roles.role_pair_types, roles.entries);
+                        }
+                        if let Some(cfg) = av.config {
+                            println!("  medium: {:?}", cfg.medium);
+                            if let Some(w) = cfg.wifi {
+                                println!(
+                                    "  wifi: ssid_len={} pass_len={} channel={:?} client_ip={:?} server_mac={:?} kcp={:?}",
+                                    w.ssid.as_ref().map(|s| s.len()).unwrap_or(0),
+                                    w.password.as_ref().map(|s| s.len()).unwrap_or(0),
+                                    w.channel,
+                                    w.client_ip,
+                                    w.server_mac,
+                                    w.kcp
+                                );
+                            }
+                            if let Some(lan) = cfg.lan_kcp {
+                                println!("  lan_kcp: {:?}", lan);
+                            }
+                        }
+                    }
+                    if let Some(sq) = parsed.server_query {
+                        println!("  server_query: {:?}", sq);
+                    }
+                }
+                Err(err) => println!("  decode error: {err}"),
+            }
+        }
+        Err(err) => println!("PROBE RESULT: {err:#}"),
+    }
+    let _ = session.close().await;
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -1163,9 +2144,11 @@ async fn main() -> Result<()> {
         "mdns" => cmd_mdns(rest).await,
         "connect-ble" => cmd_connect_ble(rest).await,
         "connect-lan" => cmd_connect_lan(rest).await,
+        "connect-p2p" => cmd_connect_p2p(rest).await,
         "dump-services" => cmd_dump_services(rest).await,
         "hotspot-status" => cmd_hotspot_status(rest).await,
         "start-hotspot" => cmd_start_hotspot(rest).await,
+        "probe-p2p" => cmd_probe_p2p(rest).await,
         "clipboard" => cmd_clipboard(rest).await,
         "send-file" => cmd_send_file(rest).await,
         "recv-file" => cmd_recv_file(rest).await,

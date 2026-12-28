@@ -44,6 +44,21 @@ impl LanLink {
 
     /// Explicit medium tag for upgraded links (e.g. LAN 0x80/0x100, P2P 0x20).
     pub fn with_medium(io: PhysicalIo, kind: LinkKind, medium: u64) -> Result<Self> {
+        Self::with_medium_and_initial(io, kind, medium, None)
+    }
+
+    /// Server-side variant that feeds the first `recv_from` datagram into KCP
+    /// before entering the connected `recv` loop.
+    pub fn with_medium_and_initial(
+        io: PhysicalIo,
+        kind: LinkKind,
+        medium: u64,
+        initial_dgram: Option<&[u8]>,
+    ) -> Result<Self> {
+        let mut kcp = Kcp::new()?;
+        if let Some(dgram) = initial_dgram {
+            kcp.input(dgram)?;
+        }
         Ok(Self {
             id: LinkId::new(kind, io.peer.to_string()),
             kind,
@@ -55,7 +70,7 @@ impl LanLink {
             last_received: Mutex::new(Instant::now()),
             pending: Mutex::new(VecDeque::new()),
             state: tokio::sync::Mutex::new(KcpState {
-                kcp: Kcp::new()?,
+                kcp,
                 started: Instant::now(),
             }),
         })
