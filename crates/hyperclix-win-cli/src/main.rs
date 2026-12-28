@@ -35,6 +35,13 @@ COMMANDS:
                                     Authenticate encrypted Lyra session over WinRT BLE (no pairing)
     connect-lan [--match <str>] [--ip <ip> --port <port>] [--local-ip <ip>] [--listen <secs>]
                                     Connect via BLE->LAN bootstrap or direct LAN KCP endpoint
+    dump-services [--mode ble|lan] [--match <str>] [--ip <ip> --port <port>] [--local-ip <ip>]
+                  [-d <secs>] [--listen <secs>] [--out <file>] [--raw-hex]
+                                    Dump peer Networking DeviceInfo, all advertised services, and unknown protobuf fields
+    hotspot-status [--mode ble|lan] [--match <str>] [-d <secs>]
+                                    Query peer phone cellular/network status via LyraAccountApService (2703)
+    start-hotspot [--mode ble|lan] [--match <str>] [-d <secs>] [--timeout <secs>] [--show-password]
+                                    Remotely enable peer phone hotspot over BLE/LAN (redacts password by default)
     clipboard [--mode ble|lan] [--match <str>] [--ip <ip> --port <port>] [--local-ip <ip>]
               [--text <str>] [--file <path>...] [--no-system] [--listen <secs>] [-d <secs>]
                                     Universal Clipboard sync (default: BLE, works without same Wi-Fi)
@@ -437,6 +444,399 @@ async fn cmd_connect_lan(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn to_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn printable_preview(bytes: &[u8], max_len: usize) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let slice = &bytes[..bytes.len().min(max_len)];
+    if slice
+        .iter()
+        .all(|b| b.is_ascii_graphic() || *b == b' ' || *b == b'\t')
+    {
+        let mut s = String::from_utf8_lossy(slice).into_owned();
+        if bytes.len() > max_len {
+            s.push_str("...");
+        }
+        Some(s)
+    } else {
+        None
+    }
+}
+
+fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut result = 0u64;
+    let mut shift = 0u32;
+    while *pos < buf.len() {
+        let byte = buf[*pos];
+        *pos += 1;
+        result |= u64::from(byte & 0x7f) << shift;
+        if (byte & 0x80) == 0 {
+            return Some(result);
+        }
+        shift += 7;
+        if shift >= 64 {
+            return None;
+        }
+    }
+    None
+}
+
+enum WireVal<'a> {
+    Varint(u64),
+    Fixed64(u64),
+    Bytes(&'a [u8]),
+    Fixed32(u32),
+}
+
+fn parse_proto_fields(buf: &[u8]) -> Option<Vec<(u32, WireVal<'_>)>> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < buf.len() {
+        let tag = read_varint(buf, &mut pos)?;
+        let field_num = (tag >> 3) as u32;
+        let wire_type = tag & 0x07;
+        if field_num == 0 {
+            return None;
+        }
+        let val = match wire_type {
+            0 => WireVal::Varint(read_varint(buf, &mut pos)?),
+            1 => {
+                if pos + 8 > buf.len() {
+                    return None;
+                }
+                let v = u64::from_le_bytes(buf[pos..pos + 8].try_into().ok()?);
+                pos += 8;
+                WireVal::Fixed64(v)
+            }
+            2 => {
+                let len = read_varint(buf, &mut pos)? as usize;
+                if pos + len > buf.len() {
+                    return None;
+                }
+                let s = &buf[pos..pos + len];
+                pos += len;
+                WireVal::Bytes(s)
+            }
+            5 => {
+                if pos + 4 > buf.len() {
+                    return None;
+                }
+                let v = u32::from_le_bytes(buf[pos..pos + 4].try_into().ok()?);
+                pos += 4;
+                WireVal::Fixed32(v)
+            }
+            _ => return None,
+        };
+        out.push((field_num, val));
+    }
+    Some(out)
+}
+
+fn extract_network_device_bytes(envelope_raw: &[u8]) -> Option<&[u8]> {
+    let env_fields = parse_proto_fields(envelope_raw)?;
+    let mut kind = 0u64;
+    let mut sync_body = None;
+    let mut reply_body = None;
+    for (num, val) in env_fields {
+        match (num, val) {
+            (1, WireVal::Varint(v)) => kind = v,
+            (5, WireVal::Bytes(b)) => sync_body = Some(b),
+            (6, WireVal::Bytes(b)) => reply_body = Some(b),
+            _ => {}
+        }
+    }
+    let (body, dev_field) = if kind == 1 {
+        (sync_body?, 2u32)
+    } else if kind == 2 {
+        (reply_body?, 3u32)
+    } else {
+        return None;
+    };
+    for (num, val) in parse_proto_fields(body)? {
+        if num == dev_field {
+            if let WireVal::Bytes(b) = val {
+                return Some(b);
+            }
+        }
+    }
+    None
+}
+
+fn is_interesting_service(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    k.contains("apservice")
+        || k.contains("accountap")
+        || k.contains("hotspot")
+        || k.contains("softap")
+        || k.contains("tether")
+        || k.contains("wifi")
+        || k.contains("bluetooth")
+        || k.contains("lyra")
+        || k.contains("network")
+        || k.contains("relay")
+        || k.contains("trust")
+}
+
+fn format_networking_dump(raw: &[u8], include_raw_hex: bool) -> String {
+    use hyperclix_core::protocol::messages::device::{NetworkDeviceExt, NetworkingMessage};
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let msg = match NetworkingMessage::decode(raw) {
+        Ok(m) => m,
+        Err(err) => {
+            let _ = writeln!(out, "Failed to decode NetworkingMessage: {err:#}");
+            if include_raw_hex {
+                let _ = writeln!(out, "raw_hex ({} bytes): {}", raw.len(), to_hex(raw));
+            }
+            return out;
+        }
+    };
+
+    let (kind_label, version, device) = match msg {
+        NetworkingMessage::Sync { version, device } => ("Sync", version, device),
+        NetworkingMessage::Reply {
+            status,
+            version,
+            device,
+        } => {
+            let _ = writeln!(out, "reply_status    : {status}");
+            ("Reply", version, device)
+        }
+        NetworkingMessage::Unknown(k) => {
+            let _ = writeln!(out, "Unknown NetworkingMessage kind={k} ({} bytes)", raw.len());
+            if include_raw_hex {
+                let _ = writeln!(out, "raw_hex: {}", to_hex(raw));
+            }
+            return out;
+        }
+    };
+
+    let _ = writeln!(out, "\n=== Peer Networking {kind_label} (version={version}, {} bytes) ===", raw.len());
+    let _ = writeln!(out, "  name            : {:?}", device.name);
+    let _ = writeln!(out, "  market_name     : {:?}", device.market_name);
+    let _ = writeln!(out, "  device_type     : {:?}", device.device_type);
+    let _ = writeln!(out, "  short_id        : {:?}", device.short_id);
+    let _ = writeln!(
+        out,
+        "  full_id         : {:?}",
+        device
+            .full_id
+            .as_deref()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+    );
+    let _ = writeln!(out, "  region          : {:?}", device.region);
+    let _ = writeln!(
+        out,
+        "  supported_medium: {:?} (0x{:X})",
+        device.supported_medium,
+        device.supported_medium.unwrap_or(0)
+    );
+    let _ = writeln!(out, "  service_version : {:?}", device.service_version);
+    let _ = writeln!(out, "  lan_ip          : {:?}", device.lan_ip_addr());
+    let _ = writeln!(out, "  lan_port        : {:?}", device.lan_port_u16());
+    let _ = writeln!(out, "  wifi_ssid       : {:?}", device.wifi_ssid_str());
+
+    let mut services = device.services_map();
+    services.sort_by(|a, b| a.0.cmp(&b.0));
+    let _ = writeln!(out, "\n=== Advertised Services ({}) ===", services.len());
+    let mut interesting = Vec::new();
+    for (key, data) in &services {
+        let hex_val = to_hex(data);
+        let mark = if is_interesting_service(key) {
+            interesting.push((key.clone(), data.clone()));
+            "   <-- [INTERESTING]"
+        } else {
+            ""
+        };
+        let _ = writeln!(out, "  {key}={hex_val}{mark}");
+    }
+
+    if !interesting.is_empty() {
+        let _ = writeln!(out, "\n=== Highlighted Services Detail ===");
+        for (key, data) in interesting {
+            let preview = printable_preview(&data, 80)
+                .map(|s| format!(" ascii={s:?}"))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "  - {key} (len={}): hex={}{preview}",
+                data.len(),
+                to_hex(&data)
+            );
+        }
+    }
+
+    if let Some(dev_bytes) = extract_network_device_bytes(raw) {
+        if let Some(fields) = parse_proto_fields(dev_bytes) {
+            const KNOWN_FIELDS: &[u32] = &[1, 2, 3, 4, 8, 14, 15, 19, 20, 21, 23, 25, 35, 36];
+            let _ = writeln!(out, "\n=== Extra / Unknown NetworkDevice Protobuf Fields ===");
+            let mut count = 0usize;
+            for (num, val) in fields {
+                if KNOWN_FIELDS.contains(&num) {
+                    continue;
+                }
+                count += 1;
+                match val {
+                    WireVal::Varint(v) => {
+                        let _ = writeln!(out, "  field {num:>2} (varint)  = {v} (0x{v:X})");
+                    }
+                    WireVal::Fixed64(v) => {
+                        let _ = writeln!(out, "  field {num:>2} (fixed64) = {v} (0x{v:016X})");
+                    }
+                    WireVal::Fixed32(v) => {
+                        let _ = writeln!(out, "  field {num:>2} (fixed32) = {v} (0x{v:08X})");
+                    }
+                    WireVal::Bytes(b) => {
+                        if let Some(text) = printable_preview(b, 200) {
+                            let _ = writeln!(out, "  field {num:>2} (bytes,{:>3}) = {text:?}", b.len());
+                        } else {
+                            let shown = &b[..b.len().min(64)];
+                            let suffix = if b.len() > 64 { "..." } else { "" };
+                            let _ = writeln!(
+                                out,
+                                "  field {num:>2} (bytes,{:>3}) = {}{suffix}",
+                                b.len(),
+                                to_hex(shown)
+                            );
+                        }
+                    }
+                }
+            }
+            if count == 0 {
+                let _ = writeln!(out, "  (none)");
+            }
+        }
+    }
+
+    if include_raw_hex {
+        let _ = writeln!(out, "\n=== Raw Networking Envelope Hex ({} bytes) ===", raw.len());
+        let _ = writeln!(out, "{}", to_hex(raw));
+    }
+    out
+}
+
+async fn cmd_hotspot_status(args: &[String]) -> Result<()> {
+    let timeout_secs: u64 = flag_value(args, "--timeout")
+        .unwrap_or_else(|| "10".into())
+        .parse()?;
+    let (record, account) = require_active_account().await?;
+    let (session, _cancel_tx) = connect_session_from_args(args, &record, &account, "ble").await?;
+    print_session_summary(&session);
+    let result = session
+        .query_phone_net_status(Duration::from_secs(timeout_secs))
+        .await;
+    let _ = session.close().await;
+    let status = result?;
+    println!("\nPhoneNetStatus (2703): {status}");
+    Ok(())
+}
+
+async fn cmd_start_hotspot(args: &[String]) -> Result<()> {
+    let timeout_secs: u64 = flag_value(args, "--timeout")
+        .unwrap_or_else(|| "15".into())
+        .parse()?;
+    let show_password = has_flag(args, "--show-password");
+    let (record, account) = require_active_account().await?;
+    let (session, _cancel_tx) = connect_session_from_args(args, &record, &account, "ble").await?;
+    print_session_summary(&session);
+    let result = session
+        .request_start_hotspot(Duration::from_secs(timeout_secs))
+        .await;
+    let _ = session.close().await;
+    let creds = result?;
+    println!("\n=== Remote Hotspot Ready ===");
+    println!("  status   : {}", creds.status);
+    println!("  flags    : {}", to_hex(&creds.flags));
+    println!("  ssid     : {}", creds.ssid);
+    if show_password {
+        println!("  password : {}", creds.password);
+    } else {
+        println!(
+            "  password : <redacted len={}> (pass --show-password to print)",
+            creds.password.len()
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_dump_services(args: &[String]) -> Result<()> {
+    let listen_secs: u64 = flag_value(args, "--listen")
+        .unwrap_or_else(|| "3".into())
+        .parse()?;
+    let out_path = flag_value(args, "--out").map(PathBuf::from);
+    let raw_hex = has_flag(args, "--raw-hex");
+    let (record, account) = require_active_account().await?;
+    let (session, _cancel_tx) = connect_session_from_args(args, &record, &account, "ble").await?;
+    print_session_summary(&session);
+
+    let mut report = String::new();
+    let mut events = session.events();
+    let mut last_raw = session.peer_networking_raw();
+
+    if listen_secs > 0 {
+        println!("  waiting         : {listen_secs}s for any follow-up Networking updates...");
+        let deadline = tokio::time::sleep(Duration::from_secs(listen_secs));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut deadline => break,
+                ev = events.recv() => match ev {
+                    Ok(SessionEvent::Networking { module: 0, data }) => {
+                        if last_raw.as_deref() != Some(data.as_slice()) {
+                            last_raw = Some(data);
+                        }
+                    }
+                    Ok(SessionEvent::Networking { module, data }) => {
+                        println!(
+                            "  [EVENT] Networking module={module} len={} hex={}",
+                            data.len(),
+                            to_hex(&data[..data.len().min(64)])
+                        );
+                    }
+                    Ok(SessionEvent::Disconnected(reason)) => {
+                        println!("  [EVENT] Disconnected: {reason}");
+                        break;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if let Some(raw) = last_raw {
+        let dumped = format_networking_dump(&raw, raw_hex);
+        print!("{dumped}");
+        report.push_str(&dumped);
+    } else {
+        println!("\n(no raw Networking module-0 packet captured; falling back to peer_services map)");
+        for (k, v) in session.peer_services() {
+            println!("  {k}={}", to_hex(&v));
+        }
+    }
+
+    if let Some(path) = out_path {
+        std::fs::write(&path, &report)
+            .with_context(|| format!("failed to write dump to {}", path.display()))?;
+        println!("\nSaved dump to: {}", path.display());
+    }
+
+    session.close().await?;
+    println!("Session closed cleanly.");
+    Ok(())
+}
+
 fn preview_text(text: &str) -> String {
     let single = text.replace('\r', "\\r").replace('\n', "\\n");
     if single.chars().count() > 120 {
@@ -763,6 +1163,9 @@ async fn main() -> Result<()> {
         "mdns" => cmd_mdns(rest).await,
         "connect-ble" => cmd_connect_ble(rest).await,
         "connect-lan" => cmd_connect_lan(rest).await,
+        "dump-services" => cmd_dump_services(rest).await,
+        "hotspot-status" => cmd_hotspot_status(rest).await,
+        "start-hotspot" => cmd_start_hotspot(rest).await,
         "clipboard" => cmd_clipboard(rest).await,
         "send-file" => cmd_send_file(rest).await,
         "recv-file" => cmd_recv_file(rest).await,

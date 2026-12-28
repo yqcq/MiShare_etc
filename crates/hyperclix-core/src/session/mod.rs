@@ -150,6 +150,7 @@ struct SessionInner {
     peer_lan: Mutex<Option<PeerLanInfo>>,
     peer_lan_port: Mutex<Option<u16>>,
     peer_services: Mutex<BTreeMap<String, Vec<u8>>>,
+    peer_networking_raw: Mutex<Option<Vec<u8>>>,
     region: Mutex<String>,
     cast: Arc<CastPool>,
     calling_enabled: AtomicBool,
@@ -248,7 +249,78 @@ enum Command {
     RetrySdk {
         full: u32,
     },
+    OpenRtm {
+        service: String,
+        trust: u32,
+        user_data: Vec<u8>,
+        timeout: Duration,
+        reply: oneshot::Sender<Result<RtmChannel>>,
+    },
+    SendRtm {
+        full: u32,
+        payload: Vec<u8>,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    CloseRtm {
+        full: u32,
+    },
     Close(oneshot::Sender<Result<()>>),
+}
+#[derive(Clone, Debug)]
+pub(crate) enum RtmEvent {
+    Data(Vec<u8>),
+    Closed(String),
+}
+
+pub(crate) struct RtmChannel {
+    full: u32,
+    commands: mpsc::Sender<Command>,
+    events: mpsc::UnboundedReceiver<RtmEvent>,
+    closed: bool,
+}
+
+impl RtmChannel {
+    pub(crate) fn full(&self) -> u32 {
+        self.full
+    }
+
+    pub(crate) async fn send(&self, l2_frame: &[u8]) -> Result<()> {
+        let (reply, wait) = oneshot::channel();
+        self.commands
+            .send(Command::SendRtm {
+                full: self.full,
+                payload: l2_frame.to_vec(),
+                reply,
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("session is closed"))?;
+        wait.await
+            .map_err(|_| anyhow::anyhow!("RTM send acknowledgement interrupted"))?
+    }
+
+    pub(crate) async fn recv(&mut self) -> Option<RtmEvent> {
+        self.events.recv().await
+    }
+
+    pub(crate) async fn close(&mut self) {
+        if !self.closed {
+            self.closed = true;
+            let _ = self
+                .commands
+                .send(Command::CloseRtm { full: self.full })
+                .await;
+        }
+    }
+}
+
+impl Drop for RtmChannel {
+    fn drop(&mut self) {
+        if !self.closed {
+            let _ = self
+                .commands
+                .try_send(Command::CloseRtm { full: self.full });
+        }
+    }
 }
 enum MediaCommand {
     Send(Vec<u8>, oneshot::Sender<Result<()>>),

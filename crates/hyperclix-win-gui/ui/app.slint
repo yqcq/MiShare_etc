@@ -1563,7 +1563,7 @@ export component AppWindow inherits Window {
                                 }
 
                                 Text {
-                                    text: "说明：HyperClix 上游暂未实现远程开启手机热点的私有指令 (LyraAccountApService)；配置热点名称后，点击设备页「连手机热点」可一键切换电脑 Wi-Fi 并自动完成 BLE → LAN 握手。";
+                                    text: "说明：点击设备页「连手机热点」会自动通过 BLE 远程开启同账号小米手机热点 (LyraAccountApService)，通过临时配置连接 Wi-Fi（用后即删，不保存密码）并升级 LAN KCP；此处热点名称仅作不支持远程开热点时的回退。";
                                     font-size: 10px;
                                     color: Theme.text-muted;
                                     wrap: word-wrap;

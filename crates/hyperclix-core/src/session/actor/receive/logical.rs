@@ -355,7 +355,14 @@ impl PhysicalActor {
                     &frame,
                 );
             }
-            LogicalBody::Close(_) => {
+            LogicalBody::Close(close) => {
+                if let Some(rtm) = &mut connection.rtm {
+                    let msg = format!("peer closed RTM channel (reason={:?})", close.reason);
+                    if let Some(reply) = rtm.reply.take() {
+                        let _ = reply.send(Err(anyhow::anyhow!(msg.clone())));
+                    }
+                    let _ = rtm.events_tx.send(crate::session::RtmEvent::Closed(msg));
+                }
                 return self.handle_close(connection, full).await;
             }
             _ => {}
@@ -494,6 +501,32 @@ impl PhysicalActor {
             connection.phase,
             upgrade.is_some()
         );
+        if connection.rtm.is_some() {
+            if status == 0 {
+                self.send_inner(connection, &LogicalBody::ack_ok(), true)?;
+                connection.phase = 3;
+                if let Some(rtm) = &mut connection.rtm
+                    && let (Some(reply), Some(events)) = (rtm.reply.take(), rtm.events_rx.take())
+                {
+                    let _ = reply.send(Ok(crate::session::RtmChannel {
+                        full,
+                        commands: self.session.inner.commands.clone(),
+                        events,
+                        closed: false,
+                    }));
+                }
+                return Ok(true);
+            }
+            if let Some(rtm) = &mut connection.rtm
+                && let Some(reply) = rtm.reply.take()
+            {
+                let _ = reply.send(Err(anyhow::anyhow!(
+                    "phone rejected RTM service {}: {status}",
+                    connection.service
+                )));
+            }
+            return Ok(false);
+        }
         if status != 0 {
             if let Some(reply) = connection.reply.take() {
                 let _ = reply.send(Err(anyhow::anyhow!(
@@ -606,6 +639,10 @@ impl PhysicalActor {
                     &frame,
                 );
             }
+            connection.phase = 3;
+            return Ok(true);
+        }
+        if connection.rtm.is_some() {
             connection.phase = 3;
             return Ok(true);
         }

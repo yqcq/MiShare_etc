@@ -7,6 +7,7 @@ use hyperclix_core::{
     ServiceRegion, Session, SessionEvent,
     clipboard::{Clipboard, ClipboardContent, ClipboardFile},
     discovery::{self, DeviceEndpoint},
+    hotspot::LYRA_AP_SERVICE,
     mishare::{MiShare, TransferEvent, TransferTask},
     proximity::{BleDevice, NearbyOptions, NearbyScanner},
 };
@@ -674,6 +675,97 @@ async fn scan_ble_sorted(account: &Account, duration: Duration) -> Result<Vec<Bl
     Ok(found)
 }
 
+fn escape_xml(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn build_wlan_profile_xml(ssid: &str, password: &str) -> String {
+    let escaped_ssid = escape_xml(ssid);
+    let security = if password.is_empty() {
+        "<authEncryption><authentication>open</authentication><encryption>none</encryption><useOneX>false</useOneX></authEncryption>".to_owned()
+    } else {
+        let escaped_pwd = escape_xml(password);
+        format!(
+            "<authEncryption><authentication>WPA2PSK</authentication><encryption>AES</encryption><useOneX>false</useOneX></authEncryption><sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>{escaped_pwd}</keyMaterial></sharedKey>"
+        )
+    };
+    format!(
+        r#"<?xml version="1.0"?>
+<WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">
+    <name>{escaped_ssid}</name>
+    <SSIDConfig>
+        <SSID>
+            <name>{escaped_ssid}</name>
+        </SSID>
+    </SSIDConfig>
+    <connectionType>ESS</connectionType>
+    <connectionMode>auto</connectionMode>
+    <MSM>
+        <security>
+            {security}
+        </security>
+    </MSM>
+</WLANProfile>"#
+    )
+}
+
+#[cfg(windows)]
+fn connect_windows_wifi_with_credentials(ssid: &str, password: &str) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = std::env::temp_dir().join(format!(
+        "hyperclix-wlan-{}-{nonce}.xml",
+        std::process::id()
+    ));
+    let xml = build_wlan_profile_xml(ssid, password);
+    std::fs::write(&tmp_path, xml.as_bytes()).context("写入临时 Wi-Fi 配置失败")?;
+
+    let add_out = std::process::Command::new("netsh")
+        .args([
+            "wlan",
+            "add",
+            "profile",
+            &format!("filename={}", tmp_path.display()),
+            "user=current",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    // Always delete the temporary profile immediately because it contains the Wi-Fi password.
+    let _ = std::fs::remove_file(&tmp_path);
+
+    let add_out = add_out.context("执行 netsh wlan add profile 失败")?;
+    if !add_out.status.success() {
+        let stderr = String::from_utf8_lossy(&add_out.stderr);
+        let stdout = String::from_utf8_lossy(&add_out.stdout);
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else {
+            stdout.trim()
+        };
+        tracing::warn!(
+            target: "hotspot_ui",
+            "netsh wlan add profile failed for {ssid}: {detail}; trying existing profile"
+        );
+    }
+
+    connect_windows_wifi_profile(ssid)
+}
+
+#[cfg(not(windows))]
+fn connect_windows_wifi_with_credentials(_ssid: &str, _password: &str) -> Result<()> {
+    anyhow::bail!("当前系统不支持 netsh wlan profile 连接");
+}
+
 #[cfg(windows)]
 fn connect_windows_wifi_profile(ssid: &str) -> Result<()> {
     use std::os::windows::process::CommandExt;
@@ -845,14 +937,198 @@ async fn handle_connect_hotspot(
     on_event: &EventCallback,
     cmd_tx: &mpsc::UnboundedSender<UiCommand>,
 ) {
-    if state.account.is_none() {
+    let Some(account) = state.account.clone() else {
         emit_status(on_event, 2, "请先登录小米账号");
         return;
+    };
+
+    // 1. Prefer true remote hotspot activation over BLE (`LyraAccountApService`).
+    let mut remote_result: Result<(hyperclix_core::hotspot::HotspotCredentials, Option<u16>)> =
+        Err(anyhow::anyhow!("未尝试远程开启"));
+
+    if let Some(session) = state.session.clone()
+        && session.link_kind() == Some(LinkKind::Ble)
+        && session.peer_services().contains_key(LYRA_AP_SERVICE)
+    {
+        on_event(BackendEvent::Busy(true));
+        emit_status(
+            on_event,
+            0,
+            format!("正在通过 BLE 远程开启 {} 的个人热点...", session.peer_display_name()),
+        );
+        let active_ble_port = session.peer_lan_port();
+        match session.request_start_hotspot(Duration::from_secs(15)).await {
+            Ok(creds) => {
+                disconnect_session(state, on_event, false).await;
+                remote_result = Ok((creds, active_ble_port));
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target: "hotspot_ui",
+                    "remote start hotspot over active BLE failed: {err:#}"
+                );
+                remote_result = Err(err);
+            }
+        }
+        on_event(BackendEvent::Busy(false));
+    } else {
+        on_event(BackendEvent::Scanning(true));
+        emit_status(on_event, 0, "正在扫描附近小米手机以远程开启热点...");
+        let scan_res = scan_ble_sorted(&account, Duration::from_secs(6)).await;
+        on_event(BackendEvent::Scanning(false));
+
+        if let Ok(found) = scan_res {
+            let target_opt = pick_auto_connect_target(
+                &found,
+                &state.preferred_device_addr,
+                &state.preferred_device_name,
+            )
+            .map(|i| found[i].clone());
+            state.devices = found.into_iter().map(DiscoveredEntry::Ble).collect();
+            on_event(BackendEvent::Devices(to_device_views(&state.devices)));
+
+            if let Some(target) = target_opt {
+                let had_ble = state
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.link_kind() == Some(LinkKind::Ble));
+                if state.session.is_some() {
+                    disconnect_session(state, on_event, false).await;
+                    if had_ble {
+                        tokio::time::sleep(Duration::from_millis(450)).await;
+                    }
+                }
+                on_event(BackendEvent::Busy(true));
+                emit_status(
+                    on_event,
+                    0,
+                    format!("正在通过 BLE 连接 {} 并远程开启热点...", target.name),
+                );
+                let (_cancel_tx, cancel_rx) = watch::channel(false);
+                match Session::connect_ble(
+                    &account,
+                    &target,
+                    connect_options(&state.device_name),
+                    cancel_rx,
+                )
+                .await
+                {
+                    Ok(ble_session) => {
+                        let known_port = ble_session.peer_lan_port();
+                        if ble_session.peer_services().contains_key(LYRA_AP_SERVICE) {
+                            match ble_session
+                                .request_start_hotspot(Duration::from_secs(15))
+                                .await
+                            {
+                                Ok(creds) => {
+                                    let _ = ble_session.close().await;
+                                    save_preferred_device(state, on_event, &target);
+                                    remote_result = Ok((creds, known_port));
+                                }
+                                Err(err) => {
+                                    let _ = ble_session.close().await;
+                                    remote_result = Err(err);
+                                }
+                            }
+                        } else {
+                            let _ = ble_session.close().await;
+                            remote_result = Err(anyhow::anyhow!(
+                                "目标设备 {} 不支持远程开启热点 (LyraAccountApService)",
+                                target.name
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        remote_result = Err(err);
+                    }
+                }
+                on_event(BackendEvent::Busy(false));
+            }
+        }
     }
+
+    if let Ok((creds, known_port)) = remote_result {
+        on_event(BackendEvent::Busy(true));
+        emit_status(
+            on_event,
+            0,
+            format!("已远程开启手机热点「{}」，正在连接电脑 Wi-Fi...", creds.ssid),
+        );
+        // Save the discovered hotspot SSID so the UI reflects it (never save the password).
+        if !creds.ssid.is_empty() && state.hotspot_ssid != creds.ssid {
+            state.hotspot_ssid = creds.ssid.clone();
+            let mut cfg = settings::load();
+            cfg.hotspot_ssid = creds.ssid.clone();
+            let _ = settings::save(&cfg);
+        }
+        let wifi_res = connect_windows_wifi_with_credentials(&creds.ssid, &creds.password);
+        if let Err(err) = wifi_res {
+            on_event(BackendEvent::Busy(false));
+            emit_status(on_event, 3, format!("热点已开启，但自动连接 Wi-Fi 失败: {err:#}"));
+            return;
+        }
+        emit_status(
+            on_event,
+            0,
+            format!("正在等待热点「{}」分配网络网关...", creds.ssid),
+        );
+        let gw = wait_for_default_gateway(Duration::from_secs(12)).await;
+        refresh_interfaces(on_event);
+
+        if let (Some((local_ip, gw_ip)), Some(port)) = (gw, known_port) {
+            for attempt in 1..=2 {
+                emit_status(
+                    on_event,
+                    0,
+                    format!("正在直连手机热点 LAN KCP ({gw_ip}:{port}, 第 {attempt} 次)..."),
+                );
+                let endpoint = DeviceEndpoint::new(local_ip, gw_ip, port);
+                let (_cancel_tx, cancel_rx) = watch::channel(false);
+                match Session::connect(
+                    &account,
+                    &endpoint,
+                    connect_options(&state.device_name),
+                    cancel_rx,
+                )
+                .await
+                {
+                    Ok(session) => {
+                        on_event(BackendEvent::Busy(false));
+                        install_session(state, session, on_event, cmd_tx).await;
+                        emit_status(
+                            on_event,
+                            1,
+                            format!("已远程开启并连接手机热点「{}」", creds.ssid),
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        tracing::info!(
+                            target: "hotspot_ui",
+                            "hotspot direct LAN KCP attempt {attempt} failed: {err:#}"
+                        );
+                        if attempt == 1 {
+                            tokio::time::sleep(Duration::from_millis(800)).await;
+                        }
+                    }
+                }
+            }
+        }
+        on_event(BackendEvent::Busy(false));
+        handle_auto_connect(state, on_event, cmd_tx, true).await;
+        return;
+    }
+
+    // 2. Fallback: manual hotspot SSID profile if configured.
     let ssid = state.hotspot_ssid.trim().to_owned();
+    let remote_err = remote_result.err().map(|e| format!("{e:#}")).unwrap_or_default();
     if !ssid.is_empty() {
         on_event(BackendEvent::Busy(true));
-        emit_status(on_event, 0, format!("正在切换电脑 Wi-Fi 到手机热点「{ssid}」..."));
+        emit_status(
+            on_event,
+            2,
+            format!("远程开启热点失败（{remote_err}），正在尝试切换已保存热点「{ssid}」..."),
+        );
         let connect_res = connect_windows_wifi_profile(&ssid);
         if let Err(err) = connect_res {
             on_event(BackendEvent::Busy(false));
@@ -874,14 +1150,14 @@ async fn handle_connect_hotspot(
                 format!("已尝试连接「{ssid}」，但未检测到默认网关，仍将尝试 BLE → LAN 探测..."),
             );
         }
+        handle_auto_connect(state, on_event, cmd_tx, true).await;
     } else {
         emit_status(
             on_event,
-            0,
-            "未配置热点 Wi-Fi 名称，正在尝试通过当前网络 BLE → 热点网关连接（可在「设置」中保存热点名称）...",
+            3,
+            format!("远程开启热点失败: {remote_err}（也可在「设置」中配置已保存的热点名称作为回退）"),
         );
     }
-    handle_auto_connect(state, on_event, cmd_tx, true).await;
 }
 
 async fn handle_scan_ble(state: &mut WorkerState, on_event: &EventCallback) {
@@ -1936,7 +2212,7 @@ async fn handle_start_qr_login(
 
 #[cfg(test)]
 mod tests {
-    use super::{pick_auto_connect_target, strip_html_tags};
+    use super::{build_wlan_profile_xml, escape_xml, pick_auto_connect_target, strip_html_tags};
     use hyperclix_core::proximity::BleDevice;
 
     fn fake_ble(name: &str, addr: &str, ty: u8, rssi: i16, same: Option<bool>) -> BleDevice {
@@ -1974,5 +2250,17 @@ mod tests {
         // Only strangers -> None
         let strangers = vec![fake_ble("Other", "AA:00:00:00:00:01", 1, -30, Some(false))];
         assert_eq!(pick_auto_connect_target(&strangers, "", ""), None);
+    }
+
+    #[test]
+    fn escapes_xml_and_builds_wlan_profile() {
+        assert_eq!(escape_xml("A&B<C>\"D'"), "A&amp;B&lt;C&gt;&quot;D&apos;");
+        let wpa = build_wlan_profile_xml("Phone&AP", "p<w>d&1");
+        assert!(wpa.contains("<name>Phone&amp;AP</name>"));
+        assert!(wpa.contains("<authentication>WPA2PSK</authentication>"));
+        assert!(wpa.contains("<keyMaterial>p&lt;w&gt;d&amp;1</keyMaterial>"));
+        let open = build_wlan_profile_xml("OpenAP", "");
+        assert!(open.contains("<authentication>open</authentication>"));
+        assert!(!open.contains("keyMaterial"));
     }
 }

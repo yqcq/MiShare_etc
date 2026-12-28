@@ -112,6 +112,7 @@ impl Session {
                 peer_lan: Mutex::new(None),
                 peer_lan_port: Mutex::new(None),
                 peer_services: Mutex::new(BTreeMap::new()),
+                peer_networking_raw: Mutex::new(None),
                 region: Mutex::new(region),
                 cast: Arc::new(CastPool::default()),
                 calling_enabled,
@@ -572,6 +573,10 @@ impl Session {
     pub fn peer_port(&self) -> Option<u16> {
         (self.inner.endpoint.port != 0).then_some(self.inner.endpoint.port)
     }
+    /// KCP port advertised by the peer in `Networking` (available even when `peer_ip` is unset in hotspot mode).
+    pub fn peer_lan_port(&self) -> Option<u16> {
+        *self.inner.peer_lan_port.lock().unwrap()
+    }
     pub(crate) fn primary_peer_ip(&self) -> Ipv4Addr {
         self.inner.endpoint.ip
     }
@@ -693,6 +698,14 @@ impl Session {
             .unwrap()
             .get(unique_name)
             .cloned()
+    }
+    /// Snapshot of all services advertised by the peer in `Networking` (`app:name -> data`).
+    pub fn peer_services(&self) -> BTreeMap<String, Vec<u8>> {
+        self.inner.peer_services.lock().unwrap().clone()
+    }
+    /// Raw protobuf bytes of the latest valid `Networking` module-0 message received from the peer.
+    pub fn peer_networking_raw(&self) -> Option<Vec<u8>> {
+        self.inner.peer_networking_raw.lock().unwrap().clone()
     }
     pub fn events(&self) -> broadcast::Receiver<SessionEvent> {
         self.inner.events.subscribe()
@@ -968,6 +981,31 @@ impl Session {
         )
         .await?;
         Ok(())
+    }
+    /// Open an encrypted BLE/LAN RTM logical channel without starting an SDK UDP/KCP socket.
+    pub(crate) async fn open_rtm_channel(
+        &self,
+        service: &str,
+        trust: u32,
+        user_data: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<super::RtmChannel> {
+        let (reply, wait) = oneshot::channel();
+        self.inner
+            .commands
+            .send(Command::OpenRtm {
+                service: service.to_owned(),
+                trust,
+                user_data,
+                timeout,
+                reply,
+            })
+            .await
+            .context("connection is closed")?;
+        tokio::time::timeout(timeout, wait)
+            .await
+            .context("timed out opening RTM service channel")?
+            .context("RTM service channel setup interrupted")?
     }
     pub async fn close(&self) -> Result<()> {
         let _closing = self.inner.close.lock().await;

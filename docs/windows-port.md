@@ -1,7 +1,7 @@
 # HyperClix Windows Port — Development Notes & Context
 
 - **Base upstream commit**: `f9e1dc6` (HyperClix `v1.1.0`, branch `windows-port`)
-- **Windows release version**: `v1.1.0-win.1` (`hyperclix-win-gui` & `hyperclix-win-cli`)
+- **Windows release version**: `v1.1.0-win.2` (`hyperclix-win-gui` & `hyperclix-win-cli`)
 - **Edition / MSRV**: Rust `edition = "2024"`, `rust-version = "1.100"`
 
 This document captures the full engineering context, build environment, hardware verification results, protocol discoveries, and next-step roadmap for continuing Windows development on HyperClix.
@@ -22,7 +22,7 @@ This document captures the full engineering context, build environment, hardware
   - `ui/app.slint` — Full UI (Devices / Clipboard / MiShare / Account / Settings)
   - `assets/icon.png` — 128×128 anti-aliased app icon
 - **`crates/hyperclix-win-cli`**: Standalone Windows CLI exposing the ported Lyra protocol stack:
-  - `status`, `login`, `scan`, `mdns`, `connect-ble`, `connect-lan`, `clipboard`, `send-file`, `recv-file`
+  - `status`, `login`, `scan`, `mdns`, `connect-ble`, `connect-lan`, `dump-services`, `hotspot-status`, `start-hotspot`, `clipboard`, `send-file`, `recv-file`
 
 ### Core Platform Porting & Fixes
 New Windows modules added in `crates/hyperclix-core/src/transport/`:
@@ -38,7 +38,9 @@ Modified cross-platform crates:
 - `crates/hyperclix-core/src/features/clipboard/mod.rs` & `channel_file.rs` — Improved inbound `module=1` diagnostics and Windows compatibility
 - `crates/hyperclix-core/src/transport/discovery.rs` — Windows default gateway lookup (`route print 0.0.0.0`, windowless `CREATE_NO_WINDOW = 0x0800_0000`) sorted by metric (+ unit test)
 - `crates/hyperclix-core/src/session/handle.rs` — Enabled `hotspot_endpoint` / `probe_hotspot` on Windows (3s timeout) and integrated fallback probing into `connect_ble_to_lan` when `lan_info` is `None`
-- `crates/hyperclix-ipc/*`, `crates/hyperclix-media/*` — Windows compilation compatibility (`cfg` guards)
+- `crates/hyperclix-proto/proto/lyra.proto` & `src/messages/lyra/logical.rs` — Added optional `UserInfo.capability` (tag 5) and `encode_user_info_with_capability` required by `LyraAccountApService` (+ wire-exact unit test)
+- `crates/hyperclix-core/src/session/` — Added clean internal encrypted RTM logical channel (`RtmChannel` / `RtmEvent`, `OpenRtm` / `SendRtm` / `CloseRtm`, zero payload hex logging) plus `peer_services()`, `peer_networking_raw()`, and `peer_lan_port()`
+- `crates/hyperclix-core/src/features/hotspot.rs` — Implemented `LyraAccountApService` remote phone hotspot activation (`query_phone_net_status`, `request_start_hotspot`, `request_start_hotspot_with_options`, redacted `Debug` for `HotspotCredentials`, and 6 unit tests)
 
 ---
 
@@ -101,7 +103,8 @@ Account tested: `<ACCOUNT_ID>` (`profile=OTHER_PC (21)`, `region=cn`).
 | GUI icons, light theme, tray, autostart | Windows | Local | Verified |
 | Always-on MiShare receive (`always_receive_mishare`) | Unit tested + built | LAN / Hotspot | Ready for hardware re-test |
 | Startup auto-connect (`auto_connect`) | Unit tested + built | BLE → LAN / BLE | Ready for hardware re-test |
-| 「连手机热点」button (`netsh wlan connect` + BLE → LAN) | Built | Hotspot | Ready for hardware re-test |
+| 「连手机热点」button (BLE remote start hotspot + temp XML profile + LAN KCP) | `Xiaomi 17 Ultra` | BLE → Hotspot LAN | Implemented & built (live BLE `RequestStartHotspot` verified) |
+| Remote phone hotspot activation (`LyraAccountApService`) | `Xiaomi 17 Ultra` | BLE-only | **Verified** (`2201` + `230k` received in ~1.9s) |
 
 Observed device details:
 - **`Xiaomi 17 Ultra`** (`AA:BB:CC:DD:EE:01`, redacted, `peer_type=1`, random addr): in personal hotspot mode, BLE `Networking` reports `ip=None port=Some(55852) ssid=None` while PC gets e.g. `192.168.43.10` with default gateway `192.168.43.1` (the phone's KCP IP).
@@ -133,18 +136,35 @@ Observed device details:
 
 ## 5. Next Steps & Research Roadmap
 
-### A. Remote Phone Hotspot Activation (`LyraAccountApService`)
-Xiaomi PC Manager supports turning on a nearby same-account Xiaomi phone's hotspot without touching the phone ("通信共享").
-- **Known entry point**: In `docs/testing-poco-f8-ultra-global.md:97`, a phone advertised:
-  ```text
-  com.xiaomi.bluetooth:LyraAccountApService=0105000702010000010001
-  ```
-  Tablets (`Xiaomi Pad 7S Pro 12.5`) do not advertise this service.
-- **Suggested research plan**:
-  1. Add a `dump-services` subcommand to `hyperclix-win-cli` to inspect raw `Networking` service entries and hex payloads advertised by `Xiaomi 17 Ultra` (HyperOS version check + confirm `LyraAccountApService` presence).
-  2. Investigate whether `OTHER_PC (21)` vs `PC (4)` profile and which `trust` level are required to open a logical channel to `com.xiaomi.bluetooth:LyraAccountApService`.
-  3. Reverse/analyze the request & response payload schema (expected: start AP / fetch `SSID` + `password` + band/channel) via authorized analysis of `com.xiaomi.bluetooth` / Xiaomi PC Manager logs or protocol definitions.
-  4. Wire the confirmed RPC into `Session::open_channel_with_data` and connect Windows Wi-Fi automatically via WinRT `WiFiAdapter` or temporary `netsh wlan` XML profile, then upgrade to `LAN KCP`.
+### A. Remote Phone Hotspot Activation (`LyraAccountApService`) — Verified & Implemented
+Remote activation over pure BLE without touching the phone or spoofing `XiaomiPcManager.exe` is now implemented in `crates/hyperclix-core/src/features/hotspot.rs` and wired into `hyperclix-win-gui`'s「连手机热点」button and `hyperclix-win-cli` (`hotspot-status`, `start-hotspot`).
+
+Verified 5-layer wire stack (`org.xconnect.lab`):
+```text
+Logical Open:
+  service = "com.xiaomi.bluetooth:LyraAccountApService", trust = 16
+  UserInfo (private_data):
+    field 1: platform = 2 (Windows)
+    field 2: package_name = "org.xconnect.lab"
+    field 5: 29-byte capability descriptor (required; omitting it triggers close 52011)
+    field 6: version = 1
+
+Layer 0/1: DataFrame { kind: Networking (mesh=4), slot: peer_local, encrypted: true }
+Layer 2:   micont_rtm 16B header: [0x10, 0x00, msg_type, 0x10, l2_len_be, 0*10]
+           - msg_type=5 (CreateChannelCmd): protobuf { f1: local_ch(1), f2: full as i32, f3: 1 }
+           - msg_type=6 (CreateChannelResp): protobuf { f2: peer_channel_id }
+           - msg_type=1 (Data)
+Layer 3:   4B peer_channel_id BE
+Layer 4:   TransHeaderV2 8B header: [0x82, 0x18, (8 + app.len())_be, 0x00, 0x00, 0x00, 0x01]
+Layer 5:   NCMessageManager payload:
+           - RequestPhoneNetStatus (4B): 00060000 -> 02070003020001 ("2703", status = raw + 1)
+           - RequestStartHotspot   (7B): 00010003<auto_hs>00<band>
+                                         -> 02020001<status> ("2201" opening ack)
+                                         -> 0203<len><status><flags:3><ssid_len><ssid><pwd_len><pwd>... ("230k")
+```
+- `HotspotCredentials`'s `Debug` impl always redacts the password.
+- `hyperclix-win-gui` writes a temporary WLAN XML profile, imports it with `netsh wlan add profile` (`CREATE_NO_WINDOW`), **deletes the XML file immediately**, connects, waits for the default gateway, and directly connects LAN KCP using the peer's advertised `peer_lan_port` (falling back to `BLE → LAN` or a manually saved hotspot SSID if unsupported).
+- Tablets (`Xiaomi Pad 7S Pro 12.5`) do not advertise `LyraAccountApService`.
 
 ### B. Other Improvements
 - **Windows Wi-Fi Direct GC client** (`upgrade_win.rs`) to achieve direct P2P links without a shared router or manual hotspot.

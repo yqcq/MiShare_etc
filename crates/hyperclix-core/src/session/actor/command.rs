@@ -96,6 +96,81 @@ impl PhysicalActor {
                 self.connections.insert(full, connection);
                 result?;
             }
+            Command::OpenRtm {
+                service,
+                trust,
+                user_data,
+                timeout,
+                reply,
+            } => {
+                let res = self.start_logical(
+                    &service,
+                    trust,
+                    self.session.sdk_platform(),
+                    "",
+                    timeout,
+                    &mut None,
+                );
+                match res {
+                    Ok(full) => {
+                        if let Some(conn) = self.connections.get_mut(&full) {
+                            let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
+                            conn.user_data = user_data;
+                            conn.rtm = Some(super::RtmState {
+                                reply: Some(reply),
+                                events_tx,
+                                events_rx: Some(events_rx),
+                            });
+                        } else {
+                            let _ = reply.send(Err(anyhow::anyhow!(
+                                "RTM logical connection vanished after start"
+                            )));
+                        }
+                    }
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                    }
+                }
+            }
+            Command::SendRtm {
+                full,
+                payload,
+                reply,
+            } => {
+                let res = (|| -> Result<()> {
+                    let conn = self
+                        .connections
+                        .get(&full)
+                        .context("RTM logical channel not found")?;
+                    ensure!(conn.rtm.is_some(), "logical channel is not an RTM channel");
+                    ensure!(conn.auth.complete(), "RTM channel not authenticated");
+                    let slot = if conn.peer_local != 0 {
+                        conn.peer_local
+                    } else {
+                        conn.remote
+                    };
+                    let encrypted = conn.auth.encrypt(&payload)?;
+                    let frame = crate::protocol::messages::data::DataFrame {
+                        kind: crate::protocol::messages::data::DataKind::Networking,
+                        slot,
+                        encrypted: true,
+                        payload: encrypted,
+                    }
+                    .encode();
+                    self.queue_on(conn.physical, &frame)
+                })();
+                let _ = reply.send(res);
+            }
+            Command::CloseRtm { full } => {
+                if let Some(conn) = self.connections.remove(&full) {
+                    if conn.rtm.is_some() && self.physical_active(conn.physical) {
+                        let _ = self.queue_on(
+                            conn.physical,
+                            &close_frame(conn.local, conn.remote, full),
+                        );
+                    }
+                }
+            }
             Command::Close(reply) => self.begin_close(reply).await?,
         }
         Ok(())

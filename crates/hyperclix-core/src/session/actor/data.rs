@@ -141,6 +141,8 @@ impl PhysicalActor {
                             );
                             return Ok(());
                         }
+                        *self.session.inner.peer_networking_raw.lock().unwrap() =
+                            Some(payload.body.clone());
                         let reply = encode_networking_reply(0, 1, &self.own_device);
                         self.queue_on(c.physical, &network_transport(c, 0, &reply)?)?;
                         if !c.outgoing {
@@ -163,6 +165,8 @@ impl PhysicalActor {
                                 return Ok(());
                             }
                         };
+                        *self.session.inner.peer_networking_raw.lock().unwrap() =
+                            Some(payload.body.clone());
                         if region_changed {
                             let sync = encode_networking_sync(1, &self.own_device);
                             self.queue_on(c.physical, &network_transport(c, 0, &sync)?)?;
@@ -176,6 +180,10 @@ impl PhysicalActor {
                 module: payload.module,
                 data: payload.body,
             });
+        } else if let Some(rtm) = &c.rtm {
+            let _ = rtm
+                .events_tx
+                .send(super::super::RtmEvent::Data(clear.to_vec()));
         } else if c.service == crate::protocol::service::CAMERA_METADATA {
             self.receive_hardware_service(c, full, clear).await;
         } else {

@@ -58,6 +58,12 @@ impl UpgradeState {
     }
 }
 
+struct RtmState {
+    reply: Option<oneshot::Sender<Result<super::RtmChannel>>>,
+    events_tx: mpsc::UnboundedSender<super::RtmEvent>,
+    events_rx: Option<mpsc::UnboundedReceiver<super::RtmEvent>>,
+}
+
 struct LogicalConnection {
     physical: u8,
     upgrade: UpgradeState,
@@ -82,6 +88,7 @@ struct LogicalConnection {
     reply: Option<oneshot::Sender<Result<Channel>>>,
     channel: Option<Channel>,
     closing: bool,
+    rtm: Option<RtmState>,
 }
 
 pub(super) struct LogicalConnectionInit {
@@ -128,6 +135,7 @@ impl LogicalConnection {
             reply: init.reply,
             channel: None,
             closing: false,
+            rtm: None,
         }
     }
 }
@@ -409,6 +417,17 @@ impl PhysicalActor {
                         .map(ToString::to_string)
                         .unwrap_or_else(|| "connection closed".into())
                 )));
+            }
+            if let Some(rtm) = &mut connection.rtm {
+                let reason = outcome
+                    .as_ref()
+                    .err()
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| "connection closed".into());
+                if let Some(reply) = rtm.reply.take() {
+                    let _ = reply.send(Err(anyhow::anyhow!(reason.clone())));
+                }
+                let _ = rtm.events_tx.send(super::RtmEvent::Closed(reason));
             }
         }
         if let Some(ready) = self.ready.take() {

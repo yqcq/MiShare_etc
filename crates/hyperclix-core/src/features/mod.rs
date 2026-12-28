@@ -4,5 +4,6 @@ pub mod calling;
 pub mod camera;
 pub mod clipboard;
 pub mod desktop;
+pub mod hotspot;
 pub mod mishare;
 pub mod relay;

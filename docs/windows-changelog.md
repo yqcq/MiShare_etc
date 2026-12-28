@@ -1,5 +1,15 @@
 # HyperClix Windows Release Notes
 
+## v1.1.0-win.2 (2026-12-28)
+
+### Added
+- **Remote phone hotspot activation over pure BLE (`com.xiaomi.bluetooth:LyraAccountApService`)**:
+  - Added optional `UserInfo.capability` (tag 5) and `encode_user_info_with_capability` in `hyperclix-proto` (no `XiaomiPcManager.exe` spoofing required).
+  - Added clean internal encrypted `RtmChannel` in `hyperclix-core::session` (no payload hex logging).
+  - Added `hyperclix-core::hotspot` (`query_phone_net_status`, `request_start_hotspot`, `request_start_hotspot_with_options`) with password-redacted `Debug` and unit tests.
+  - Wired `hyperclix-win-gui`'s「连手机热点」button to remotely start the phone hotspot over BLE, join via a temporary WLAN XML profile (deleted immediately after `netsh wlan add profile`), wait for the default gateway, and connect directly to LAN KCP (with fallback to saved hotspot SSID).
+  - Added `dump-services`, `hotspot-status`, and `start-hotspot` (password redacted unless `--show-password`) commands to `hyperclix-win-cli`.
+
 ## v1.1.0-win.1 (2026-12-28)
 
 First tagged Windows release of HyperClix (`windows-port` branch, based on upstream `f9e1dc6` / `v1.1.0`).

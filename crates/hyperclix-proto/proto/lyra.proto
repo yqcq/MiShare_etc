@@ -156,6 +156,7 @@ message UserInfo {
   optional uint32 platform = 1;
   optional bytes package_name = 2;
   optional bytes user_data = 4;
+  optional bytes capability = 5;
   optional uint64 version = 6;
   optional bytes quick_peer_port = 10;
 }
