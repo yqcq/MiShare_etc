@@ -184,7 +184,7 @@ jobs:
           install -m755 target/release/hyperclix-ui   "$TAR_ROOT/target/release/"
           cp -a packaging "$TAR_ROOT/packaging"
           cp -a crates/hyperclix-ui/icons/. "$TAR_ROOT/crates/hyperclix-ui/icons/"
-          cp LICENSE THIRD-PARTY-LICENSES.txt README.md README.zh-CN.md "$TAR_ROOT/"
+          cp LICENSE THIRD-PARTY-LICENSES.txt README.md README.en.md "$TAR_ROOT/"
           tar -C stage -czf "dist/${TAR_NAME}.tar.gz" "${TAR_NAME}"
           ls -lh dist/
 
