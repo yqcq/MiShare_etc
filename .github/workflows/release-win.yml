@@ -1,0 +1,182 @@
+name: Release (Windows)
+
+on:
+  push:
+    tags:
+      - 'v*-win.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Windows release tag (e.g. v1.1.0-win.3); defaults to v<hyperclix-win-gui version>'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build & Publish Windows x86_64 Release
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve and validate Windows release version
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          function Get-CrateVersion($path) {
+            $m = Select-String -Path $path -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+            if (-not $m) {
+              throw "Could not parse package version from $path"
+            }
+            return $m.Matches[0].Groups[1].Value
+          }
+
+          $guiVer = Get-CrateVersion "crates/hyperclix-win-gui/Cargo.toml"
+          $cliVer = Get-CrateVersion "crates/hyperclix-win-cli/Cargo.toml"
+          if ($guiVer -ne $cliVer) {
+            throw "Version mismatch: hyperclix-win-gui=$guiVer vs hyperclix-win-cli=$cliVer"
+          }
+
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $tag = $env:GITHUB_REF_NAME
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
+            $tag = $env:INPUT_TAG
+          } else {
+            $tag = "v$guiVer"
+          }
+
+          $tagVer = $tag -replace '^v', ''
+          if ($tagVer -ne $guiVer) {
+            throw "Tag $tag does not match Windows crate version $guiVer"
+          }
+
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "version=$guiVer" >> $env:GITHUB_OUTPUT
+          Write-Host "Windows release target: tag=$tag version=$guiVer"
+
+      - name: Install Windows native build tools (protoc, nasm, Strawberry Perl)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          choco install protoc nasm -y --no-progress
+
+          # OpenSSL vendored builds on MSVC require Strawberry Perl (not MSYS/Git perl).
+          if (-not (Test-Path "C:\Strawberry\perl\bin\perl.exe")) {
+            choco install strawberryperl -y --no-progress
+          }
+
+          # Prepend Strawberry Perl, NASM, and Chocolatey bin so they precede Git/MSYS tools.
+          $toolDirs = @(
+            "C:\Strawberry\perl\bin",
+            "C:\Program Files\NASM",
+            "C:\ProgramData\chocolatey\bin"
+          )
+          $env:PATH = ($toolDirs -join ";") + ";$env:PATH"
+          foreach ($dir in $toolDirs) {
+            if (Test-Path $dir) {
+              $dir >> $env:GITHUB_PATH
+            }
+          }
+
+          $protoc = (Get-Command protoc.exe -ErrorAction Stop).Source
+          $nasm = (Get-Command nasm.exe -ErrorAction Stop).Source
+          $perl = "C:\Strawberry\perl\bin\perl.exe"
+          if (-not (Test-Path $perl)) {
+            throw "Strawberry Perl not found at $perl"
+          }
+          "PROTOC=$protoc" >> $env:GITHUB_ENV
+          Write-Host "PROTOC=$protoc"
+          Write-Host "NASM=$nasm"
+          Write-Host "PERL=$perl"
+          & $protoc --version
+          & $nasm -v
+          & $perl --version | Select-Object -First 2
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x86_64
+
+      - name: Run Windows GUI unit tests
+        run: cargo test -p hyperclix-win-gui --locked
+
+      - name: Build Windows release binaries
+        run: cargo build --release -p hyperclix-win-gui -p hyperclix-win-cli --locked
+
+      - name: Stage release artifacts and SHA256 checksums
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path dist) { Remove-Item -Recurse -Force dist }
+          New-Item -ItemType Directory -Path dist | Out-Null
+
+          $bins = @(
+            "target/release/hyperclix-win-gui.exe",
+            "target/release/hyperclix-win-cli.exe"
+          )
+          foreach ($bin in $bins) {
+            if (-not (Test-Path $bin)) {
+              throw "Expected binary missing: $bin"
+            }
+            Copy-Item $bin dist/
+          }
+
+          $lines = foreach ($file in (Get-ChildItem dist/*.exe | Sort-Object Name)) {
+            $hash = (Get-FileHash -Algorithm SHA256 -Path $file.FullName).Hash.ToLowerInvariant()
+            "$hash  $($file.Name)"
+          }
+          $lines | Set-Content -Path dist/SHA256SUMS.txt -Encoding ascii
+          Get-ChildItem dist | Select-Object Name, Length
+          Get-Content dist/SHA256SUMS.txt
+
+      - name: Extract release notes from docs/windows-changelog.md
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $changelog = Get-Content -Raw -Encoding utf8 "docs/windows-changelog.md"
+          $escaped = [regex]::Escape($env:TAG)
+          $pattern = "(?ms)^##\s+$escaped\b.*?(?=^##\s+|\z)"
+          $match = [regex]::Match($changelog, $pattern)
+          if ($match.Success) {
+            $notes = $match.Value.Trim()
+          } else {
+            $notes = "Windows release ``$($env:TAG)`` (see ``docs/windows-changelog.md`` for details)."
+          }
+          $notes | Set-Content -Path release-notes.md -Encoding utf8
+          Get-Content release-notes.md
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $assets = Get-ChildItem dist/* | ForEach-Object { $_.FullName }
+          $exists = $false
+          try {
+            gh release view $env:TAG *> $null
+            if ($LASTEXITCODE -eq 0) { $exists = $true }
+          } catch {
+            $exists = $false
+          }
+
+          if ($exists) {
+            gh release upload $env:TAG @assets --clobber
+          } else {
+            gh release create $env:TAG @assets --title "HyperClix Windows $($env:TAG)" --notes-file release-notes.md
+          }
