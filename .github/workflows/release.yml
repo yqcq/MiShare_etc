@@ -1,0 +1,370 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0); defaults to v<workspace version>'
+        required: false
+        type: string
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Validate Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve and validate release version
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          CARGO_VER="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${INPUT_TAG:-}" ]]; then
+            TAG="${INPUT_TAG}"
+          else
+            TAG="v${CARGO_VER}"
+          fi
+
+          TAG_VER="${TAG#v}"
+          if [[ "$TAG_VER" != "$CARGO_VER" ]]; then
+            echo "Tag $TAG does not match workspace version $CARGO_VER" >&2
+            exit 1
+          fi
+
+          PRERELEASE="false"
+          if [[ "$TAG" == *-* ]]; then
+            PRERELEASE="true"
+          fi
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${CARGO_VER}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "Release target: tag=${TAG} version=${CARGO_VER} prerelease=${PRERELEASE}"
+
+  build:
+    name: Build Linux ${{ matrix.tar_arch }} Release
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            deb_arch: amd64
+            tar_arch: x86_64
+          - runner: ubuntu-24.04-arm
+            deb_arch: arm64
+            tar_arch: aarch64
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/build-frontend
+
+      - uses: ./.github/actions/setup-rust-linux
+        with:
+          extra-apt-packages: dpkg-dev
+          cache-key: ${{ matrix.tar_arch }}
+
+      - name: Build release binaries
+        run: cargo build --workspace --release --bins
+
+      - name: Package .deb and .tar.gz artifacts
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          DEB_ARCH: ${{ matrix.deb_arch }}
+          TAR_ARCH: ${{ matrix.tar_arch }}
+        run: |
+          set -euo pipefail
+          rm -rf dist stage
+          mkdir -p dist
+
+          # 1. Stage installed filesystem layout via packaging/install.sh
+          DEB_ROOT="$(pwd)/stage/deb"
+          mkdir -p "$DEB_ROOT/DEBIAN"
+          DESTDIR="$DEB_ROOT" BIN_DIR="$(pwd)/target/release" bash packaging/install.sh
+
+          # Compute exact shared library runtime dependencies for this distro release
+          mkdir -p stage/shlibs/debian
+          cat > stage/shlibs/debian/control <<EOF
+          Source: hyperclix
+
+          Package: hyperclix
+          Architecture: ${DEB_ARCH}
+          EOF
+          SHLIBS_DEPS="$(cd stage/shlibs && dpkg-shlibdeps -O \
+            "$DEB_ROOT/usr/bin/hyperclix-ui" \
+            "$DEB_ROOT/usr/bin/hyperclixd" \
+            "$DEB_ROOT/usr/libexec/hyperclix-p2pd" | sed -n 's/^shlibs:Depends=//p')"
+          INSTALLED_KB="$(du -sk "$DEB_ROOT/usr" | awk '{print $1}')"
+
+          cat > "$DEB_ROOT/DEBIAN/control" <<EOF
+          Package: hyperclix
+          Version: ${VERSION}
+          Section: net
+          Priority: optional
+          Architecture: ${DEB_ARCH}
+          Installed-Size: ${INSTALLED_KB}
+          Depends: ${SHLIBS_DEPS}
+          Recommends: bluez, iw, wpasupplicant, xdg-desktop-portal
+          Maintainer: ZeroFormStudio <https://github.com/ZeroFormStudio/HyperClix>
+          Homepage: https://github.com/ZeroFormStudio/HyperClix
+          Description: Open-source Linux cross-device interconnect client
+           HyperClix provides LAN/BLE/Wi-Fi Direct connectivity, screen mirroring,
+           standalone app windows, MiShare file transfer, clipboard sync, app relay,
+           cross-device calling, and virtual webcam streaming for Linux desktops.
+          EOF
+
+          cat > "$DEB_ROOT/DEBIAN/postinst" <<'EOF'
+          #!/bin/sh
+          set -e
+          if [ "$1" = "configure" ]; then
+              systemd-sysusers /usr/lib/sysusers.d/hyperclix-p2p.conf 2>/dev/null || true
+              rm -f /etc/NetworkManager/conf.d/90-hyperclix-unmanaged.conf
+              update-desktop-database /usr/share/applications 2>/dev/null || true
+              gtk-update-icon-cache -f -t /usr/share/icons/hicolor 2>/dev/null || true
+              if [ -d /run/systemd/system ]; then
+                  systemctl daemon-reload 2>/dev/null || true
+                  systemctl reload dbus.service 2>/dev/null || true
+                  systemctl try-restart hyperclix-p2pd.service 2>/dev/null || true
+                  if systemctl is-active --quiet NetworkManager.service 2>/dev/null; then
+                      nmcli general reload conf 2>/dev/null || systemctl reload NetworkManager.service 2>/dev/null || true
+                  fi
+              fi
+          fi
+          EOF
+          chmod 0755 "$DEB_ROOT/DEBIAN/postinst"
+
+          cat > "$DEB_ROOT/DEBIAN/postrm" <<'EOF'
+          #!/bin/sh
+          set -e
+          update-desktop-database /usr/share/applications 2>/dev/null || true
+          gtk-update-icon-cache -f -t /usr/share/icons/hicolor 2>/dev/null || true
+          if [ -d /run/systemd/system ]; then
+              systemctl daemon-reload 2>/dev/null || true
+              systemctl reload dbus.service 2>/dev/null || true
+          fi
+          EOF
+          chmod 0755 "$DEB_ROOT/DEBIAN/postrm"
+
+          dpkg-deb --root-owner-group --build "$DEB_ROOT" "dist/hyperclix_${VERSION}_${DEB_ARCH}.deb"
+
+          # 2. Generic Linux tarball (compatible with sudo ./packaging/install.sh)
+          TAR_NAME="hyperclix-${VERSION}-linux-${TAR_ARCH}"
+          TAR_ROOT="$(pwd)/stage/${TAR_NAME}"
+          mkdir -p "$TAR_ROOT/target/release" "$TAR_ROOT/crates/hyperclix-ui/icons"
+          install -m755 target/release/hyperclix-p2pd "$TAR_ROOT/target/release/"
+          install -m755 target/release/hyperclixd     "$TAR_ROOT/target/release/"
+          install -m755 target/release/hyperclix-ui   "$TAR_ROOT/target/release/"
+          cp -a packaging "$TAR_ROOT/packaging"
+          cp -a crates/hyperclix-ui/icons/. "$TAR_ROOT/crates/hyperclix-ui/icons/"
+          cp LICENSE THIRD-PARTY-LICENSES.txt README.md README.zh-CN.md "$TAR_ROOT/"
+          tar -C stage -czf "dist/${TAR_NAME}.tar.gz" "${TAR_NAME}"
+          ls -lh dist/
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.tar_arch }}
+          path: |
+            dist/*.deb
+            dist/*.tar.gz
+          if-no-files-found: error
+
+  prepare-flatpak:
+    name: Prepare Flatpak Offline Sources
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: src
+
+      - uses: actions/checkout@v7
+        with:
+          repository: ZeroFormStudio/HyperClix-flatpak
+          path: flatpak
+
+      - uses: astral-sh/setup-uv@v10.4.2
+
+      - name: Generate offline Cargo and pnpm sources for this release
+        env:
+          RELEASE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          curl -fsSL \
+            https://raw.githubusercontent.com/flatpak/flatpak-builder-tools/master/cargo/flatpak-cargo-generator.py \
+            -o /tmp/flatpak-cargo-generator.py
+          uv run --with aiohttp --with tomlkit python3 /tmp/flatpak-cargo-generator.py \
+            src/Cargo.lock \
+            -o flatpak/cargo-sources.json
+
+          uvx --from "git+https://github.com/flatpak/flatpak-builder-tools.git#subdirectory=node" \
+            flatpak-node-generator pnpm src/ui/pnpm-lock.yaml \
+            -o flatpak/pnpm-sources.json
+
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          sha = os.environ["RELEASE_SHA"]
+          path = pathlib.Path("flatpak/xyz.zeroform.HyperClix.yml")
+          text = path.read_text(encoding="utf-8")
+          text = re.sub(
+              r"(url:\s*https://github\.com/ZeroFormStudio/HyperClix\.git\n)(?:\s+tag:.*\n)?(\s+commit:\s*)[0-9a-f]+",
+              rf"\g<1>\g<2>{sha}",
+              text,
+              count=1,
+          )
+          if sha not in text:
+              raise SystemExit("Failed to update HyperClix commit SHA in xyz.zeroform.HyperClix.yml")
+          path.write_text(text, encoding="utf-8")
+          PY
+
+      - name: Upload prepared Flatpak manifest and sources
+        uses: actions/upload-artifact@v7
+        with:
+          name: flatpak-manifest
+          path: |
+            flatpak/xyz.zeroform.HyperClix.yml
+            flatpak/cargo-sources.json
+            flatpak/pnpm-sources.json
+          if-no-files-found: error
+
+  build-flatpak:
+    name: Build Linux ${{ matrix.tar_arch }} Flatpak
+    needs: [prepare, prepare-flatpak]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            tar_arch: x86_64
+          - runner: ubuntu-24.04-arm
+            tar_arch: aarch64
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51
+      options: --privileged
+    steps:
+      - name: Download prepared Flatpak manifest and sources
+        uses: actions/download-artifact@v8
+        with:
+          name: flatpak-manifest
+
+      - name: Install required SDK extensions
+        run: |
+          flatpak install --system --noninteractive --arch=${{ matrix.tar_arch }} flathub \
+            org.freedesktop.Sdk.Extension.rust-stable//26.08 \
+            org.freedesktop.Sdk.Extension.node24//26.08 \
+            org.freedesktop.Sdk.Extension.llvm22//26.08
+
+      - name: Lint Flatpak manifest
+        run: flatpak-builder-lint manifest xyz.zeroform.HyperClix.yml
+
+      - name: Build Flatpak bundle
+        uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        with:
+          arch: ${{ matrix.tar_arch }}
+          bundle: hyperclix-${{ needs.prepare.outputs.version }}-linux-${{ matrix.tar_arch }}.flatpak
+          upload-artifact: false
+          manifest-path: xyz.zeroform.HyperClix.yml
+          mirror-screenshots-url: https://dl.flathub.org/media
+          cache-key: flatpak-gnome51-${{ matrix.tar_arch }}-${{ hashFiles('xyz.zeroform.HyperClix.yml', 'cargo-sources.json', 'pnpm-sources.json') }}
+
+      - name: Lint built OSTree repo
+        run: flatpak-builder-lint repo repo
+
+      - name: Upload Flatpak release artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-flatpak-${{ matrix.tar_arch }}
+          path: hyperclix-${{ needs.prepare.outputs.version }}-linux-${{ matrix.tar_arch }}.flatpak
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, build, build-flatpak]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate combined checksums
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum *.deb *.tar.gz *.flatpak > SHA256SUMS.txt)
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+
+      - name: Determine git-cliff arguments
+        id: cliff_args
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "args=--latest --strip all" >> "$GITHUB_OUTPUT"
+          else
+            echo "args=--unreleased --tag ${TAG} --strip all" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Generate release notes
+        uses: orhun/git-cliff-action@v4
+        with:
+          config: cliff.toml
+          args: ${{ steps.cliff_args.outputs.args }}
+        env:
+          OUTPUT: release-notes.md
+          GITHUB_TOKEN: ${{ github.token }}
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          cat release-notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            ARGS=(--title "HyperClix ${TAG}" --notes-file release-notes.md)
+            if [[ "$PRERELEASE" == "true" ]]; then
+              ARGS+=(--prerelease)
+            fi
+            gh release create "$TAG" dist/* "${ARGS[@]}"
+          fi

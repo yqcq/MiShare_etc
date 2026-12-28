@@ -1,0 +1,1683 @@
+import { ComboBox, LineEdit, ProgressIndicator, ScrollView, Switch } from "std-widgets.slint";
+
+export struct DeviceItem {
+    name: string,
+    address: string,
+    source: string,       // "BLE" or "mDNS"
+    rssi_text: string,
+    same_account: bool,
+    device_type: string,
+    endpoint_ip: string,
+    endpoint_port: int,
+    local_ip: string,
+    address_type: string,
+}
+
+export struct ClipboardEntry {
+    direction: string,    // "发出" or "收到"
+    is_outgoing: bool,
+    kind: string,         // "文本" or "文件"
+    timestamp: string,
+    preview: string,
+    copy_value: string,
+    open_path: string,
+}
+
+export struct TransferEntry {
+    direction: string,    // "发送" or "接收"
+    title: string,
+    detail: string,
+    open_path: string,
+    is_error: bool,
+}
+
+global Theme {
+    out property <color> bg: #F3F5F9;
+    out property <color> sidebar: #FAFBFC;
+    out property <color> surface: #FFFFFF;
+    out property <color> border: #E2E6EE;
+    out property <color> border-subtle: #ECEFF5;
+    out property <color> accent: #0F6CBD;
+    out property <color> accent-hover: #115EA3;
+    out property <color> accent-soft: #EBF3FC;
+    out property <color> text-primary: #1B1E24;
+    out property <color> text-secondary: #5B6472;
+    out property <color> text-muted: #7C8594;
+    out property <color> success: #107C41;
+    out property <color> success-soft: #E8F6EE;
+    out property <color> warning: #9A5B00;
+    out property <color> warning-soft: #FFF4E5;
+    out property <color> danger: #C42B1C;
+    out property <color> danger-soft: #FDE7E9;
+}
+
+global Icons {
+    out property <string> devices: "M3 5 L15 5 L15 15 L3 15 Z M6.5 19 L11.5 19 M9 15 L9 19 M15.5 9.5 L21 9.5 L21 19 L15.5 19 Z M17.7 16.5 L18.8 16.5";
+    out property <string> clipboard: "M9 3.5 L15 3.5 L15 6.8 L9 6.8 Z M9 5 L5.5 5 L5.5 20.5 L18.5 20.5 L18.5 5 L15 5 M8.5 11 L15.5 11 M8.5 15 L13.5 15";
+    out property <string> transfer: "M4 8 L19.5 8 M15.5 4 L19.5 8 L15.5 12 M20 16 L4.5 16 M8.5 12 L4.5 16 L8.5 20";
+    out property <string> account: "M12 11.2 C14.3 11.2 16.1 9.4 16.1 7.1 C16.1 4.8 14.3 3 12 3 C9.7 3 7.9 4.8 7.9 7.1 C7.9 9.4 9.7 11.2 12 11.2 Z M4.5 20.5 C4.5 16.5 7.9 13.8 12 13.8 C16.1 13.8 19.5 16.5 19.5 20.5";
+    out property <string> settings: "M4 6.5 L7.5 6.5 M12.5 6.5 L20 6.5 M10 4.3 C11.2 4.3 12.2 5.3 12.2 6.5 C12.2 7.7 11.2 8.7 10 8.7 C8.8 8.7 7.8 7.7 7.8 6.5 C7.8 5.3 8.8 4.3 10 4.3 Z M4 12 L12.5 12 M17.5 12 L20 12 M15 9.8 C16.2 9.8 17.2 10.8 17.2 12 C17.2 13.2 16.2 14.2 15 14.2 C13.8 14.2 12.8 13.2 12.8 12 C12.8 10.8 13.8 9.8 15 9.8 Z M4 17.5 L6.5 17.5 M11.5 17.5 L20 17.5 M9 15.3 C10.2 15.3 11.2 16.3 11.2 17.5 C11.2 18.7 10.2 19.7 9 19.7 C7.8 19.7 6.8 18.7 6.8 17.5 C6.8 16.3 7.8 15.3 9 15.3 Z";
+    out property <string> check: "M4.5 12.5 L9.8 17.8 L19.5 6.8";
+    out property <string> link: "M9.5 14.5 L14.5 9.5 M11 7 L12.6 5.4 C14.3 3.7 17 3.7 18.6 5.4 C20.3 7 20.3 9.7 18.6 11.4 L17 13 M13 17 L11.4 18.6 C9.7 20.3 7 20.3 5.4 18.6 C3.7 17 3.7 14.3 5.4 12.6 L7 11";
+    out property <string> radar: "M12 3.5 C16.7 3.5 20.5 7.3 20.5 12 C20.5 16.7 16.7 20.5 12 20.5 C7.3 20.5 3.5 16.7 3.5 12 C3.5 7.3 7.3 3.5 12 3.5 Z M12 7.8 C14.3 7.8 16.2 9.7 16.2 12 C16.2 14.3 14.3 16.2 12 16.2 C9.7 16.2 7.8 14.3 7.8 12 C7.8 9.7 9.7 7.8 12 7.8 Z M12 12 L16.8 7.2";
+    out property <string> upload: "M12 16 L12 4.5 M7.2 9.2 L12 4.5 L16.8 9.2 M4.5 19.5 L19.5 19.5";
+    out property <string> download: "M12 4.5 L12 16 M7.2 11.2 L12 16 L16.8 11.2 M4.5 19.5 L19.5 19.5";
+    out property <string> folder: "M3 6.5 L9.5 6.5 L11.5 8.8 L21 8.8 L21 19 L3 19 Z";
+    out property <string> qr: "M3.5 3.5 L9.5 3.5 L9.5 9.5 L3.5 9.5 Z M14.5 3.5 L20.5 3.5 L20.5 9.5 L14.5 9.5 Z M3.5 14.5 L9.5 14.5 L9.5 20.5 L3.5 20.5 Z M14.5 14.5 L17 14.5 L17 17 L14.5 17 Z M18.5 14.5 L20.5 14.5 L20.5 17 L18.5 17 Z M14.5 18.5 L20.5 18.5 L20.5 20.5 L14.5 20.5 Z M6 6 L7 6 L7 7 L6 7 Z M17 6 L18 6 L18 7 L17 7 Z M6 17 L7 17 L7 18 L6 18 Z";
+}
+
+component VectorIcon inherits Rectangle {
+    in property <string> data;
+    in property <color> tint: Theme.text-secondary;
+    in property <length> icon-size: 18px;
+    in property <length> stroke-w: 1.8px;
+
+    width: icon-size;
+    height: icon-size;
+    background: transparent;
+
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        commands: root.data;
+        stroke: root.tint;
+        stroke-width: root.stroke-w;
+        fill: transparent;
+    }
+}
+
+component Card inherits Rectangle {
+    background: Theme.surface;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: Theme.border;
+}
+
+component Pill inherits Rectangle {
+    in property <string> label;
+    in property <color> fg: Theme.accent;
+    in property <color> bg: Theme.accent-soft;
+
+    height: 22px;
+    border-radius: 11px;
+    background: bg;
+    horizontal-stretch: 0;
+    min-width: label-txt.preferred-width + 16px;
+
+    label-txt := Text {
+        text: root.label;
+        color: root.fg;
+        font-size: 11px;
+        font-weight: 600;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+    }
+}
+
+component NavItem inherits Rectangle {
+    in property <string> icon-data;
+    in property <string> label;
+    in property <bool> active;
+    callback clicked;
+
+    height: 40px;
+    border-radius: 8px;
+    background: active ? Theme.accent-soft : (touch.has-hover ? #EFF2F7 : transparent);
+
+    animate background { duration: 120ms; }
+
+    Rectangle {
+        visible: root.active;
+        x: 0px;
+        y: 10px;
+        width: 3px;
+        height: 20px;
+        border-radius: 2px;
+        background: Theme.accent;
+    }
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 12px;
+        spacing: 10px;
+        alignment: start;
+
+        VerticalLayout {
+            alignment: center;
+            VectorIcon {
+                data: root.icon-data;
+                icon-size: 17px;
+                stroke-w: root.active ? 2.0px : 1.7px;
+                tint: root.active ? Theme.accent : Theme.text-secondary;
+            }
+        }
+
+        Text {
+            text: root.label;
+            font-size: 13px;
+            font-weight: root.active ? 600 : 400;
+            color: root.active ? Theme.accent : Theme.text-primary;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component SectionTitle inherits Text {
+    color: Theme.text-primary;
+    font-size: 20px;
+    font-weight: 600;
+}
+
+component SubtleButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <bool> danger: false;
+    callback clicked;
+
+    height: 32px;
+    min-width: txt.preferred-width + 24px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: danger ? #E7B8B3 : Theme.border;
+    background: !enabled ? #F1F3F6
+        : touch.pressed ? (danger ? #F9D8D5 : #E6EAF2)
+        : touch.has-hover ? (danger ? Theme.danger-soft : #F5F7FA)
+        : Theme.surface;
+
+    animate background { duration: 100ms; }
+
+    txt := Text {
+        text: root.label;
+        color: !root.enabled ? Theme.text-muted : (root.danger ? Theme.danger : Theme.text-primary);
+        font-size: 12px;
+        font-weight: 500;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+component PrimaryButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    callback clicked;
+
+    height: 32px;
+    min-width: txt.preferred-width + 26px;
+    border-radius: 6px;
+    background: !enabled ? #C8D4E3
+        : touch.pressed ? #0C5493
+        : touch.has-hover ? Theme.accent-hover
+        : Theme.accent;
+
+    animate background { duration: 100ms; }
+
+    txt := Text {
+        text: root.label;
+        color: #FFFFFF;
+        font-size: 12px;
+        font-weight: 600;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "HyperClix";
+    icon: @image-url("../assets/icon.png");
+    preferred-width: 940px;
+    preferred-height: 640px;
+    min-width: 800px;
+    min-height: 540px;
+    background: Theme.bg;
+    default-font-family: "Microsoft YaHei UI";
+
+    // Navigation & global status
+    in-out property <int> active-tab: 0;
+    in-out property <string> status-text: "就绪";
+    in-out property <int> status-level: 0; // 0=info, 1=success, 2=warning, 3=error
+    in-out property <bool> busy: false;
+
+    // Account state
+    in-out property <bool> logged-in: false;
+    in-out property <string> account-id: "";
+    in-out property <string> account-uid: "";
+    in-out property <string> account-short-id: "";
+    in-out property <string> account-profile: "";
+    in-out property <string> account-region: "";
+    in-out property <string> accounts-dir: "";
+    in-out property <int> login-region-index: 0;
+    in-out property <int> login-profile-index: 1;
+    in-out property <bool> qr-active: false;
+    in-out property <string> qr-status: "点击下方按钮生成 Xiaomi 账号登录二维码";
+    in-out property <image> qr-image;
+
+    // Connection state
+    in-out property <bool> connected: false;
+    in-out property <string> peer-name: "";
+    in-out property <string> peer-id: "";
+    in-out property <string> link-kind: ""; // "BLE" / "LAN" / "Direct"
+    in-out property <string> peer-endpoint: "";
+    in-out property <bool> scanning: false;
+    in-out property <[DeviceItem]> devices: [];
+    in-out property <string> manual-ip: "";
+    in-out property <string> manual-port: "56029";
+    in-out property <string> local-interfaces: "";
+
+    // Clipboard state
+    in-out property <bool> clipboard-enabled: false;
+    in-out property <string> clipboard-draft: "";
+    in-out property <[ClipboardEntry]> clipboard-history: [];
+
+    // MiShare state
+    in-out property <bool> transfer-active: false;
+    in-out property <bool> receiving-waiting: false;
+    in-out property <float> transfer-progress: 0.0;
+    in-out property <string> transfer-title: "";
+    in-out property <string> transfer-detail: "";
+    in-out property <[TransferEntry]> transfer-history: [];
+
+    // Settings state
+    in-out property <bool> autostart-enabled: false;
+    in-out property <bool> start-minimized: false;
+    in-out property <bool> minimize-to-tray: true;
+    in-out property <bool> auto-clipboard: true;
+    in-out property <bool> always-receive-mishare: true;
+    in-out property <bool> auto-connect: true;
+    in-out property <string> preferred-device-label: "";
+    in-out property <string> hotspot-ssid: "";
+    in-out property <string> device-name: "HyperClix Windows";
+    in-out property <string> download-dir: "";
+    in-out property <string> data-dir: "";
+
+    // Callbacks
+    callback scan-ble();
+    callback scan-mdns();
+    callback connect-hotspot();
+    callback connect-device(int, string); // index, "ble" | "lan"
+    callback connect-manual-lan(string, string);
+    callback disconnect();
+
+    callback toggle-clipboard(bool);
+    callback send-clipboard-text(string);
+    callback send-clipboard-file();
+    callback copy-text(string);
+    callback open-path(string);
+
+    callback send-mishare-files();
+    callback start-receive-mishare();
+    callback toggle-always-receive(bool);
+    callback cancel-transfer();
+    callback open-download-dir();
+
+    callback start-qr-login(int, int); // region_index, profile_index
+    callback cancel-qr-login();
+
+    callback toggle-autostart(bool);
+    callback toggle-start-minimized(bool);
+    callback toggle-minimize-to-tray(bool);
+    callback toggle-auto-clipboard(bool);
+    callback toggle-auto-connect(bool);
+    callback clear-preferred-device();
+    callback save-hotspot-ssid(string);
+    callback save-device-name(string);
+
+    HorizontalLayout {
+        // Sidebar
+        Rectangle {
+            width: 192px;
+            background: Theme.sidebar;
+            border-width: 0px;
+
+            Rectangle {
+                x: parent.width - 1px;
+                width: 1px;
+                height: parent.height;
+                background: Theme.border;
+            }
+
+            VerticalLayout {
+                padding: 14px;
+                spacing: 6px;
+
+                // Brand header
+                HorizontalLayout {
+                    height: 46px;
+                    spacing: 10px;
+                    padding-left: 6px;
+                    alignment: start;
+
+                    VerticalLayout {
+                        alignment: center;
+                        Image {
+                            source: @image-url("../assets/icon.png");
+                            width: 32px;
+                            height: 32px;
+                            image-fit: contain;
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 1px;
+                        Text {
+                            text: "HyperClix";
+                            font-size: 15px;
+                            font-weight: 700;
+                            color: Theme.text-primary;
+                        }
+                        Text {
+                            text: "Windows v1.1.0-win.1";
+                            font-size: 10px;
+                            color: Theme.text-muted;
+                        }
+                    }
+                }
+
+                Rectangle { height: 6px; }
+
+                NavItem {
+                    icon-data: Icons.devices;
+                    label: "设备";
+                    active: root.active-tab == 0;
+                    clicked => { root.active-tab = 0; }
+                }
+                NavItem {
+                    icon-data: Icons.clipboard;
+                    label: "剪贴板";
+                    active: root.active-tab == 1;
+                    clicked => { root.active-tab = 1; }
+                }
+                NavItem {
+                    icon-data: Icons.transfer;
+                    label: "文件互传";
+                    active: root.active-tab == 2;
+                    clicked => { root.active-tab = 2; }
+                }
+                NavItem {
+                    icon-data: Icons.account;
+                    label: "账号";
+                    active: root.active-tab == 3;
+                    clicked => { root.active-tab = 3; }
+                }
+                NavItem {
+                    icon-data: Icons.settings;
+                    label: "设置";
+                    active: root.active-tab == 4;
+                    clicked => { root.active-tab = 4; }
+                }
+
+                Rectangle { vertical-stretch: 1; }
+
+                // Compact bottom status card
+                Rectangle {
+                    border-radius: 8px;
+                    background: root.connected ? Theme.success-soft : #EEF1F6;
+                    border-width: 1px;
+                    border-color: root.connected ? #C6E6D4 : Theme.border-subtle;
+                    height: 54px;
+
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 8px;
+                        alignment: start;
+
+                        Rectangle {
+                            width: 8px;
+                            height: 8px;
+                            border-radius: 4px;
+                            y: 23px;
+                            background: root.connected ? Theme.success : #9AA3B2;
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 2px;
+                            Text {
+                                text: root.connected ? root.peer-name : "未连接设备";
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: root.connected ? Theme.success : Theme.text-secondary;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: root.connected ? (root.link-kind + " · 已认证") : (root.logged-in ? "已登录 · 待连接" : "请先登录账号");
+                                font-size: 10px;
+                                color: Theme.text-muted;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Main content column
+        VerticalLayout {
+            horizontal-stretch: 1;
+
+            // Main scrollable body
+            Rectangle {
+                vertical-stretch: 1;
+                clip: true;
+
+                // ===== TAB 0: DEVICES =====
+                if root.active-tab == 0: VerticalLayout {
+                    padding: 22px;
+                    spacing: 14px;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        VerticalLayout {
+                            spacing: 2px;
+                            SectionTitle { text: "附近设备"; }
+                            Text {
+                                text: "支持 BLE 免配对发现与局域网 mDNS 发现";
+                                font-size: 12px;
+                                color: Theme.text-secondary;
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: end;
+                            VerticalLayout {
+                                alignment: center;
+                                SubtleButton {
+                                    label: "连手机热点";
+                                    enabled: !root.scanning && !root.busy && root.logged-in;
+                                    clicked => { root.connect-hotspot(); }
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                SubtleButton {
+                                    label: root.scanning ? "扫描中..." : "局域网扫描";
+                                    enabled: !root.scanning;
+                                    clicked => { root.scan-mdns(); }
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                PrimaryButton {
+                                    label: root.scanning ? "扫描中..." : "BLE 扫描";
+                                    enabled: !root.scanning && root.logged-in;
+                                    clicked => { root.scan-ble(); }
+                                }
+                            }
+                        }
+                    }
+
+                    // Active session hero card
+                    Card {
+                        height: 68px;
+                        border-color: root.connected ? #C3E4D1 : Theme.border;
+                        background: root.connected ? #F7FCF9 : Theme.surface;
+
+                        HorizontalLayout {
+                            padding-left: 16px;
+                            padding-right: 16px;
+                            spacing: 12px;
+                            alignment: space-between;
+
+                            HorizontalLayout {
+                                spacing: 12px;
+                                alignment: start;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 36px;
+                                        height: 36px;
+                                        border-radius: 18px;
+                                        background: root.connected ? Theme.success-soft : #EEF1F6;
+                                        VectorIcon {
+                                            x: 9px;
+                                            y: 9px;
+                                            icon-size: 18px;
+                                            stroke-w: 2.1px;
+                                            data: root.connected ? Icons.check : Icons.link;
+                                            tint: root.connected ? Theme.success : Theme.text-muted;
+                                        }
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 3px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: start;
+                                        Text {
+                                            text: root.connected ? root.peer-name : "尚未连接任何小米设备";
+                                            font-size: 14px;
+                                            font-weight: 600;
+                                            color: Theme.text-primary;
+                                        }
+                                        if root.connected: Pill {
+                                            label: root.link-kind;
+                                            fg: Theme.success;
+                                            bg: Theme.success-soft;
+                                        }
+                                    }
+                                    Text {
+                                        text: root.connected
+                                            ? ("ID: " + root.peer-id + (root.peer-endpoint != "" ? " · " + root.peer-endpoint : " · 加密 BLE 通道已就绪"))
+                                            : (root.logged-in ? "点击右上角「BLE 扫描」发现附近的手机或平板" : "请先切换到「账号」页扫码登录");
+                                        font-size: 11px;
+                                        color: Theme.text-secondary;
+                                    }
+                                }
+                            }
+
+                            if root.connected: SubtleButton {
+                                label: "断开连接";
+                                danger: true;
+                                y: 18px;
+                                clicked => { root.disconnect(); }
+                            }
+                            if !root.connected && !root.logged-in: PrimaryButton {
+                                label: "去登录";
+                                y: 18px;
+                                clicked => { root.active-tab = 3; }
+                            }
+                        }
+                    }
+
+                    // Device list
+                    ScrollView {
+                        vertical-stretch: 1;
+
+                        VerticalLayout {
+                            spacing: 8px;
+                            alignment: start;
+
+                            if root.devices.length == 0: Card {
+                                height: 124px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 6px;
+                                    HorizontalLayout {
+                                        alignment: center;
+                                        VectorIcon {
+                                            data: Icons.radar;
+                                            icon-size: 28px;
+                                            stroke-w: 1.5px;
+                                            tint: #9AA3B2;
+                                        }
+                                    }
+                                    Text {
+                                        text: root.scanning ? "正在搜索附近设备..." : "暂无扫描结果";
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                        color: Theme.text-secondary;
+                                        horizontal-alignment: center;
+                                    }
+                                    Text {
+                                        text: "确保手机或平板开启蓝牙 / 互联互通，靠近电脑后点击「BLE 扫描」";
+                                        font-size: 11px;
+                                        color: Theme.text-muted;
+                                        horizontal-alignment: center;
+                                    }
+                                }
+                            }
+
+                            for dev[idx] in root.devices: Card {
+                                height: 70px;
+                                HorizontalLayout {
+                                    padding-left: 16px;
+                                    padding-right: 14px;
+                                    spacing: 12px;
+                                    alignment: space-between;
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        spacing: 4px;
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            alignment: start;
+                                            Text {
+                                                text: dev.name;
+                                                font-size: 14px;
+                                                font-weight: 600;
+                                                color: Theme.text-primary;
+                                            }
+                                            Pill {
+                                                label: dev.source;
+                                                fg: dev.source == "mDNS" ? Theme.success : Theme.accent;
+                                                bg: dev.source == "mDNS" ? Theme.success-soft : Theme.accent-soft;
+                                            }
+                                            if dev.same-account: Pill {
+                                                label: "同账号";
+                                                fg: Theme.success;
+                                                bg: Theme.success-soft;
+                                            }
+                                        }
+                                        Text {
+                                            text: dev.address + (dev.rssi-text != "" ? " · " + dev.rssi-text : "") + (dev.device-type != "" ? " · " + dev.device-type : "");
+                                            font-size: 11px;
+                                            color: Theme.text-secondary;
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: end;
+                                        if dev.source == "BLE": VerticalLayout {
+                                            alignment: center;
+                                            SubtleButton {
+                                                label: "BLE → LAN";
+                                                enabled: !root.busy && root.logged-in;
+                                                clicked => { root.connect-device(idx, "lan"); }
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            PrimaryButton {
+                                                label: dev.source == "mDNS" ? "连接 LAN" : "连接 BLE";
+                                                enabled: !root.busy && root.logged-in;
+                                                clicked => { root.connect-device(idx, dev.source == "mDNS" ? "lan" : "ble"); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Compact manual LAN connect bar
+                    Card {
+                        height: 54px;
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            spacing: 8px;
+                            alignment: start;
+
+                            Text {
+                                text: "手动 LAN 直连";
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: Theme.text-secondary;
+                                vertical-alignment: center;
+                            }
+                            LineEdit {
+                                placeholder-text: "设备 IP，例如 192.168.1.20";
+                                text <=> root.manual-ip;
+                                horizontal-stretch: 1;
+                                height: 30px;
+                                y: 12px;
+                            }
+                            LineEdit {
+                                placeholder-text: "端口";
+                                text <=> root.manual-port;
+                                width: 88px;
+                                height: 30px;
+                                y: 12px;
+                            }
+                            SubtleButton {
+                                label: "直连";
+                                enabled: !root.busy && root.logged-in && root.manual-ip != "";
+                                y: 11px;
+                                clicked => { root.connect-manual-lan(root.manual-ip, root.manual-port); }
+                            }
+                        }
+                    }
+                }
+
+                // ===== TAB 1: CLIPBOARD =====
+                if root.active-tab == 1: VerticalLayout {
+                    padding: 22px;
+                    spacing: 14px;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        VerticalLayout {
+                            spacing: 2px;
+                            SectionTitle { text: "跨设备剪贴板"; }
+                            Text {
+                                text: "支持 BLE 直连同步（无需同 Wi-Fi），自动写入 Windows 系统剪贴板";
+                                font-size: 12px;
+                                color: Theme.text-secondary;
+                            }
+                        }
+                        if root.connected: Pill {
+                            label: root.link-kind + " · " + root.peer-name;
+                            fg: Theme.success;
+                            bg: Theme.success-soft;
+                            y: 8px;
+                        }
+                    }
+
+                    // Toggle card
+                    Card {
+                        height: 62px;
+                        HorizontalLayout {
+                            padding-left: 16px;
+                            padding-right: 16px;
+                            alignment: space-between;
+
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 2px;
+                                Text {
+                                    text: "双向剪贴板同步";
+                                    font-size: 14px;
+                                    font-weight: 600;
+                                    color: Theme.text-primary;
+                                }
+                                Text {
+                                    text: root.clipboard-enabled
+                                        ? "已开启：复制文字将自动推送到对端，收到对端文本自动写入系统剪贴板"
+                                        : (root.connected ? "开启后自动监听并同步文本" : "请先在「设备」页连接一台设备");
+                                    font-size: 11px;
+                                    color: Theme.text-secondary;
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+                                Switch {
+                                    checked: root.clipboard-enabled;
+                                    enabled: root.connected || root.clipboard-enabled;
+                                    toggled => { root.toggle-clipboard(self.checked); }
+                                }
+                            }
+                        }
+                    }
+
+                    // Quick send card
+                    Card {
+                        height: 58px;
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            spacing: 8px;
+
+                            LineEdit {
+                                placeholder-text: "输入要发送到手机/平板的文字...";
+                                text <=> root.clipboard-draft;
+                                horizontal-stretch: 1;
+                                height: 32px;
+                                y: 13px;
+                                accepted => {
+                                    if (root.clipboard-enabled && root.clipboard-draft != "") {
+                                        root.send-clipboard-text(root.clipboard-draft);
+                                        root.clipboard-draft = "";
+                                    }
+                                }
+                            }
+                            SubtleButton {
+                                label: "发文件";
+                                enabled: root.clipboard-enabled;
+                                y: 13px;
+                                clicked => { root.send-clipboard-file(); }
+                            }
+                            PrimaryButton {
+                                label: "发送文字";
+                                enabled: root.clipboard-enabled && root.clipboard-draft != "";
+                                y: 13px;
+                                clicked => {
+                                    root.send-clipboard-text(root.clipboard-draft);
+                                    root.clipboard-draft = "";
+                                }
+                            }
+                        }
+                    }
+
+                    // History list
+                    ScrollView {
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            spacing: 8px;
+                            alignment: start;
+
+                            if root.clipboard-history.length == 0: Card {
+                                height: 116px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 6px;
+                                    HorizontalLayout {
+                                        alignment: center;
+                                        VectorIcon {
+                                            data: Icons.clipboard;
+                                            icon-size: 26px;
+                                            stroke-w: 1.5px;
+                                            tint: #9AA3B2;
+                                        }
+                                    }
+                                    Text {
+                                        text: "暂无同步记录";
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                        color: Theme.text-secondary;
+                                        horizontal-alignment: center;
+                                    }
+                                    Text {
+                                        text: "开启双向同步后，本机与对端复制的文本或文件会显示在这里";
+                                        font-size: 11px;
+                                        color: Theme.text-muted;
+                                        horizontal-alignment: center;
+                                    }
+                                }
+                            }
+
+                            for item in root.clipboard-history: Card {
+                                height: 64px;
+                                border-color: item.direction == "失败" ? #E7B8B3 : Theme.border;
+                                background: item.direction == "失败" ? #FFF9F9 : Theme.surface;
+                                HorizontalLayout {
+                                    padding-left: 14px;
+                                    padding-right: 12px;
+                                    spacing: 10px;
+                                    alignment: space-between;
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        spacing: 4px;
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            alignment: start;
+                                            Pill {
+                                                label: item.direction;
+                                                fg: item.direction == "失败" ? Theme.danger
+                                                    : item.is-outgoing ? Theme.accent : Theme.success;
+                                                bg: item.direction == "失败" ? Theme.danger-soft
+                                                    : item.is-outgoing ? Theme.accent-soft : Theme.success-soft;
+                                            }
+                                            Text {
+                                                text: item.kind + " · " + item.timestamp;
+                                                font-size: 11px;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        Text {
+                                            text: item.preview;
+                                            font-size: 12px;
+                                            color: Theme.text-primary;
+                                            overflow: elide;
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        if item.open-path != "": VerticalLayout {
+                                            alignment: center;
+                                            SubtleButton {
+                                                label: "打开";
+                                                clicked => { root.open-path(item.open-path); }
+                                            }
+                                        }
+                                        if item.copy-value != "": VerticalLayout {
+                                            alignment: center;
+                                            SubtleButton {
+                                                label: "复制";
+                                                clicked => { root.copy-text(item.copy-value); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ===== TAB 2: MISHARE =====
+                if root.active-tab == 2: VerticalLayout {
+                    padding: 22px;
+                    spacing: 14px;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        VerticalLayout {
+                            spacing: 2px;
+                            SectionTitle { text: "MiShare 文件互传"; }
+                            Text {
+                                text: "基于局域网 / Wi-Fi Direct 的高速文件收发（MiExpress）";
+                                font-size: 12px;
+                                color: Theme.text-secondary;
+                            }
+                        }
+                        SubtleButton {
+                            label: "打开下载文件夹";
+                            y: 4px;
+                            clicked => { root.open-download-dir(); }
+                        }
+                    }
+
+                    if !root.connected || root.link-kind == "BLE": Rectangle {
+                        height: 44px;
+                        border-radius: 8px;
+                        background: Theme.warning-soft;
+                        border-width: 1px;
+                        border-color: #F2D7A8;
+
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            spacing: 8px;
+                            Text {
+                                text: !root.connected
+                                    ? "提示：请先在「设备」页通过 LAN（BLE → LAN 或 mDNS / 手动 IP）连接设备后再传输文件。"
+                                    : "提示：当前仅连接了 BLE 通道。MiShare 文件互传需要局域网 LAN 连接，请返回「设备」页使用「BLE → LAN」或手动直连。";
+                                font-size: 12px;
+                                color: Theme.warning;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 12px;
+
+                        Card {
+                            horizontal-stretch: 1;
+                            height: 118px;
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 8px;
+                                alignment: space-between;
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: start;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            VectorIcon {
+                                                data: Icons.upload;
+                                                icon-size: 16px;
+                                                tint: Theme.accent;
+                                            }
+                                        }
+                                        Text {
+                                            text: "发送文件";
+                                            font-size: 15px;
+                                            font-weight: 600;
+                                            color: Theme.text-primary;
+                                        }
+                                    }
+                                    Text {
+                                        text: "选择一个或多个文件发送到当前设备";
+                                        font-size: 11px;
+                                        color: Theme.text-secondary;
+                                    }
+                                }
+                                HorizontalLayout {
+                                    alignment: start;
+                                    PrimaryButton {
+                                        label: "选择文件并发送";
+                                        enabled: root.connected && root.link-kind != "BLE" && !root.transfer-active;
+                                        clicked => { root.send-mishare-files(); }
+                                    }
+                                }
+                            }
+                        }
+
+                        Card {
+                            horizontal-stretch: 1;
+                            height: 126px;
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 8px;
+                                alignment: space-between;
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    HorizontalLayout {
+                                        alignment: space-between;
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            alignment: start;
+                                            VerticalLayout {
+                                                alignment: center;
+                                                VectorIcon {
+                                                    data: Icons.download;
+                                                    icon-size: 16px;
+                                                    tint: Theme.success;
+                                                }
+                                            }
+                                            Text {
+                                                text: "接收文件";
+                                                font-size: 15px;
+                                                font-weight: 600;
+                                                color: Theme.text-primary;
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            alignment: end;
+                                            Text {
+                                                text: "常开";
+                                                font-size: 11px;
+                                                color: Theme.text-secondary;
+                                                vertical-alignment: center;
+                                            }
+                                            Switch {
+                                                checked: root.always-receive-mishare;
+                                                toggled => { root.toggle-always-receive(self.checked); }
+                                            }
+                                        }
+                                    }
+                                    Text {
+                                        text: "保存到：" + root.download-dir;
+                                        font-size: 11px;
+                                        color: Theme.text-secondary;
+                                        overflow: elide;
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: start;
+                                    if root.always-receive-mishare && root.receiving-waiting: Pill {
+                                        label: "常驻等待接收中";
+                                        fg: Theme.success;
+                                        bg: Theme.success-soft;
+                                        y: 5px;
+                                    }
+                                    if root.always-receive-mishare && !root.receiving-waiting: Text {
+                                        text: "连接 LAN/热点后自动开始等待接收";
+                                        font-size: 11px;
+                                        color: Theme.text-muted;
+                                        vertical-alignment: center;
+                                    }
+                                    if !root.always-receive-mishare && !root.receiving-waiting: PrimaryButton {
+                                        label: "开始等待接收";
+                                        enabled: root.connected && root.link-kind != "BLE" && !root.transfer-active;
+                                        clicked => { root.start-receive-mishare(); }
+                                    }
+                                    if !root.always-receive-mishare && root.receiving-waiting: SubtleButton {
+                                        label: "取消等待";
+                                        danger: true;
+                                        clicked => { root.cancel-transfer(); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if root.transfer-active: Card {
+                        height: 82px;
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 8px;
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text {
+                                    text: root.transfer-title;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    color: Theme.text-primary;
+                                    overflow: elide;
+                                }
+                                SubtleButton {
+                                    label: "取消";
+                                    danger: true;
+                                    clicked => { root.cancel-transfer(); }
+                                }
+                            }
+                            ProgressIndicator {
+                                progress: root.transfer-progress;
+                                height: 6px;
+                            }
+                            Text {
+                                text: root.transfer-detail;
+                                font-size: 11px;
+                                color: Theme.text-secondary;
+                                overflow: elide;
+                            }
+                        }
+                    }
+
+                    ScrollView {
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            spacing: 8px;
+                            alignment: start;
+
+                            if root.transfer-history.length == 0: Card {
+                                height: 108px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 6px;
+                                    HorizontalLayout {
+                                        alignment: center;
+                                        VectorIcon {
+                                            data: Icons.folder;
+                                            icon-size: 26px;
+                                            stroke-w: 1.5px;
+                                            tint: #9AA3B2;
+                                        }
+                                    }
+                                    Text {
+                                        text: "暂无文件传输记录";
+                                        font-size: 12px;
+                                        color: Theme.text-muted;
+                                        horizontal-alignment: center;
+                                    }
+                                }
+                            }
+
+                            for item in root.transfer-history: Card {
+                                height: 58px;
+                                HorizontalLayout {
+                                    padding-left: 14px;
+                                    padding-right: 12px;
+                                    spacing: 10px;
+                                    alignment: space-between;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        spacing: 3px;
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            alignment: start;
+                                            Pill {
+                                                label: item.direction;
+                                                fg: item.is-error ? Theme.danger : Theme.accent;
+                                                bg: item.is-error ? Theme.danger-soft : Theme.accent-soft;
+                                            }
+                                            Text {
+                                                text: item.title;
+                                                font-size: 12px;
+                                                font-weight: 600;
+                                                color: Theme.text-primary;
+                                                overflow: elide;
+                                            }
+                                        }
+                                        Text {
+                                            text: item.detail;
+                                            font-size: 11px;
+                                            color: Theme.text-secondary;
+                                            overflow: elide;
+                                        }
+                                    }
+                                    if item.open-path != "": SubtleButton {
+                                        label: "打开";
+                                        y: 13px;
+                                        clicked => { root.open-path(item.open-path); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ===== TAB 3: ACCOUNT =====
+                if root.active-tab == 3: VerticalLayout {
+                    padding: 22px;
+                    spacing: 14px;
+
+                    VerticalLayout {
+                        spacing: 2px;
+                        SectionTitle { text: "小米账号"; }
+                        Text {
+                            text: "设备证书直接向 Xiaomi 官方接口申请并保存在本机用户目录";
+                            font-size: 12px;
+                            color: Theme.text-secondary;
+                        }
+                    }
+
+                    if root.logged-in: Card {
+                        height: 86px;
+                        HorizontalLayout {
+                            padding-left: 18px;
+                            padding-right: 18px;
+                            spacing: 14px;
+                            alignment: space-between;
+
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 4px;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: start;
+                                    Text {
+                                        text: root.account-id;
+                                        font-size: 15px;
+                                        font-weight: 700;
+                                        color: Theme.text-primary;
+                                    }
+                                    Pill {
+                                        label: "已登录";
+                                        fg: Theme.success;
+                                        bg: Theme.success-soft;
+                                    }
+                                }
+                                Text {
+                                    text: "UID: " + root.account-uid + " · Short ID: " + root.account-short-id + " · " + root.account-profile + " · 区域: " + root.account-region;
+                                    font-size: 12px;
+                                    color: Theme.text-secondary;
+                                }
+                            }
+                        }
+                    }
+
+                    Card {
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            padding: 20px;
+                            spacing: 14px;
+
+                            HorizontalLayout {
+                                spacing: 12px;
+                                alignment: start;
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    Text { text: "区域"; font-size: 11px; color: Theme.text-secondary; }
+                                    ComboBox {
+                                        model: ["cn (中国大陆)", "sg (新加坡/国际)", "de (欧洲)", "ru (俄罗斯)", "i2 (印度)", "us (北美)"];
+                                        current-index <=> root.login-region-index;
+                                        width: 165px;
+                                    }
+                                }
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    Text { text: "设备身份"; font-size: 11px; color: Theme.text-secondary; }
+                                    ComboBox {
+                                        model: ["pc (Xiaomi PC · 4)", "other-pc (第三方 PC · 21)"];
+                                        current-index <=> root.login-profile-index;
+                                        width: 205px;
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: end;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        if root.qr-active: SubtleButton {
+                                            label: "取消";
+                                            danger: true;
+                                            clicked => { root.cancel-qr-login(); }
+                                        }
+                                        PrimaryButton {
+                                            label: root.qr-active ? "刷新二维码" : "生成登录二维码";
+                                            clicked => { root.start-qr-login(root.login-region-index, root.login-profile-index); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                            HorizontalLayout {
+                                spacing: 20px;
+                                alignment: start;
+
+                                Rectangle {
+                                    width: 188px;
+                                    height: 188px;
+                                    border-radius: 10px;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    background: #FAFBFD;
+
+                                    if root.qr-active: Image {
+                                        source: root.qr-image;
+                                        width: 172px;
+                                        height: 172px;
+                                        x: 8px;
+                                        y: 8px;
+                                        image-fit: contain;
+                                    }
+                                    if !root.qr-active: VerticalLayout {
+                                        alignment: center;
+                                        spacing: 8px;
+                                        HorizontalLayout {
+                                            alignment: center;
+                                            VectorIcon {
+                                                data: Icons.qr;
+                                                icon-size: 32px;
+                                                stroke-w: 1.4px;
+                                                tint: #9AA3B2;
+                                            }
+                                        }
+                                        Text {
+                                            text: "二维码预览区";
+                                            font-size: 12px;
+                                            color: Theme.text-muted;
+                                            horizontal-alignment: center;
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 8px;
+                                    Text {
+                                        text: root.qr-status;
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                        color: Theme.text-primary;
+                                        wrap: word-wrap;
+                                    }
+                                    Text {
+                                        text: "1. 点击「生成登录二维码」\n2. 使用手机小米账号扫码并确认登录\n3. 成功后会自动签发并缓存设备证书";
+                                        font-size: 12px;
+                                        color: Theme.text-secondary;
+                                    }
+                                    Text {
+                                        text: "凭据目录：" + root.accounts-dir;
+                                        font-size: 10px;
+                                        color: Theme.text-muted;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ===== TAB 4: SETTINGS =====
+                if root.active-tab == 4: ScrollView {
+                    VerticalLayout {
+                        padding: 22px;
+                        spacing: 12px;
+                        alignment: start;
+
+                        VerticalLayout {
+                            spacing: 2px;
+                            SectionTitle { text: "设置"; }
+                            Text {
+                                text: "开机自启动、系统托盘行为与默认目录";
+                                font-size: 12px;
+                                color: Theme.text-secondary;
+                            }
+                        }
+
+                        // Startup & Tray card
+                        Card {
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 14px;
+
+                                Text {
+                                    text: "启动与托盘";
+                                    font-size: 13px;
+                                    font-weight: 700;
+                                    color: Theme.accent;
+                                }
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    VerticalLayout {
+                                        spacing: 2px;
+                                        Text { text: "开机自启动"; font-size: 13px; font-weight: 600; color: Theme.text-primary; }
+                                        Text { text: "写入当前用户注册表 (HKCU\\...\\Run)，无需管理员权限"; font-size: 11px; color: Theme.text-secondary; }
+                                    }
+                                    Switch {
+                                        checked: root.autostart-enabled;
+                                        toggled => { root.toggle-autostart(self.checked); }
+                                    }
+                                }
+
+                                Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    VerticalLayout {
+                                        spacing: 2px;
+                                        Text { text: "开机启动时最小化到托盘"; font-size: 13px; font-weight: 600; color: Theme.text-primary; }
+                                        Text { text: "以 --minimized 参数静默启动到系统托盘，降低后台占用"; font-size: 11px; color: Theme.text-secondary; }
+                                    }
+                                    Switch {
+                                        checked: root.start-minimized;
+                                        toggled => { root.toggle-start-minimized(self.checked); }
+                                    }
+                                }
+
+                                Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    VerticalLayout {
+                                        spacing: 2px;
+                                        Text { text: "关闭窗口时最小化到托盘"; font-size: 13px; font-weight: 600; color: Theme.text-primary; }
+                                        Text { text: "点右上角关闭仅隐藏窗口，可通过托盘菜单重新打开或彻底退出"; font-size: 11px; color: Theme.text-secondary; }
+                                    }
+                                    Switch {
+                                        checked: root.minimize-to-tray;
+                                        toggled => { root.toggle-minimize-to-tray(self.checked); }
+                                    }
+                                }
+
+                                Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    VerticalLayout {
+                                        spacing: 2px;
+                                        Text { text: "连接设备后自动开启剪贴板同步"; font-size: 13px; font-weight: 600; color: Theme.text-primary; }
+                                        Text { text: "BLE 或 LAN 会话建立成功后自动启用 Universal Clipboard"; font-size: 11px; color: Theme.text-secondary; }
+                                    }
+                                    Switch {
+                                        checked: root.auto-clipboard;
+                                        toggled => { root.toggle-auto-clipboard(self.checked); }
+                                    }
+                                }
+
+                                Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    VerticalLayout {
+                                        spacing: 2px;
+                                        Text { text: "打开软件时自动连接手机"; font-size: 13px; font-weight: 600; color: Theme.text-primary; }
+                                        Text { text: "启动后自动扫描同账号设备，优先 BLE → LAN/热点，不可用则回退 BLE"; font-size: 11px; color: Theme.text-secondary; }
+                                    }
+                                    Switch {
+                                        checked: root.auto-connect;
+                                        toggled => { root.toggle-auto-connect(self.checked); }
+                                    }
+                                }
+
+                                Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    VerticalLayout {
+                                        spacing: 2px;
+                                        Text { text: "MiShare 接收功能常开"; font-size: 13px; font-weight: 600; color: Theme.text-primary; }
+                                        Text { text: "连接 LAN / 手机热点后自动监听 incoming 文件，每批完成后自动重新就绪"; font-size: 11px; color: Theme.text-secondary; }
+                                    }
+                                    Switch {
+                                        checked: root.always-receive-mishare;
+                                        toggled => { root.toggle-always-receive(self.checked); }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Identity & Storage card
+                        Card {
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 12px;
+
+                                Text {
+                                    text: "设备与存储";
+                                    font-size: 13px;
+                                    font-weight: 700;
+                                    color: Theme.accent;
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Text {
+                                        text: "首选设备";
+                                        font-size: 12px;
+                                        color: Theme.text-secondary;
+                                        vertical-alignment: center;
+                                        width: 88px;
+                                    }
+                                    Text {
+                                        text: root.preferred-device-label != "" ? root.preferred-device-label : "自动选择同账号手机";
+                                        font-size: 12px;
+                                        color: Theme.text-primary;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+                                    if root.preferred-device-label != "": SubtleButton {
+                                        label: "清除";
+                                        clicked => { root.clear-preferred-device(); }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Text {
+                                        text: "手机热点名称";
+                                        font-size: 12px;
+                                        color: Theme.text-secondary;
+                                        vertical-alignment: center;
+                                        width: 88px;
+                                    }
+                                    LineEdit {
+                                        placeholder-text: "可选，填写已保存的手机热点 Wi-Fi SSID";
+                                        text <=> root.hotspot-ssid;
+                                        horizontal-stretch: 1;
+                                        height: 30px;
+                                    }
+                                    SubtleButton {
+                                        label: "保存";
+                                        clicked => { root.save-hotspot-ssid(root.hotspot-ssid); }
+                                    }
+                                }
+
+                                Text {
+                                    text: "说明：HyperClix 上游暂未实现远程开启手机热点的私有指令 (LyraAccountApService)；配置热点名称后，点击设备页「连手机热点」可一键切换电脑 Wi-Fi 并自动完成 BLE → LAN 握手。";
+                                    font-size: 10px;
+                                    color: Theme.text-muted;
+                                    wrap: word-wrap;
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Text {
+                                        text: "本机显示名称";
+                                        font-size: 12px;
+                                        color: Theme.text-secondary;
+                                        vertical-alignment: center;
+                                        width: 88px;
+                                    }
+                                    LineEdit {
+                                        text <=> root.device-name;
+                                        horizontal-stretch: 1;
+                                        height: 30px;
+                                    }
+                                    SubtleButton {
+                                        label: "保存";
+                                        clicked => { root.save-device-name(root.device-name); }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Text {
+                                        text: "默认下载目录";
+                                        font-size: 12px;
+                                        color: Theme.text-secondary;
+                                        vertical-alignment: center;
+                                        width: 88px;
+                                    }
+                                    Text {
+                                        text: root.download-dir;
+                                        font-size: 12px;
+                                        color: Theme.text-primary;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+                                    SubtleButton {
+                                        label: "打开";
+                                        clicked => { root.open-download-dir(); }
+                                    }
+                                }
+
+                                Text {
+                                    text: "本机网卡：" + root.local-interfaces;
+                                    font-size: 11px;
+                                    color: Theme.text-muted;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: "数据目录：" + root.data-dir;
+                                    font-size: 11px;
+                                    color: Theme.text-muted;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Bottom status bar
+            Rectangle {
+                height: 30px;
+                background: Theme.surface;
+
+                Rectangle {
+                    y: 0px;
+                    height: 1px;
+                    width: parent.width;
+                    background: Theme.border;
+                }
+
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    spacing: 8px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        Rectangle {
+                            width: 7px;
+                            height: 7px;
+                            border-radius: 4px;
+                            y: 11.5px;
+                            background: root.status-level == 1 ? Theme.success
+                                : root.status-level == 2 ? Theme.warning
+                                : root.status-level == 3 ? Theme.danger
+                                : Theme.accent;
+                        }
+                        Text {
+                            text: root.status-text;
+                            font-size: 11px;
+                            color: root.status-level == 3 ? Theme.danger : Theme.text-secondary;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+
+                    Text {
+                        text: root.autostart-enabled ? "开机自启：已开启" : "开机自启：未开启";
+                        font-size: 10px;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,111 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend:
+    name: Frontend, i18n & Static Checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/build-frontend
+      - name: Upload built UI assets
+        uses: actions/upload-artifact@v7
+        with:
+          name: ui-dist
+          path: ui/dist
+          retention-days: 1
+          if-no-files-found: error
+      - name: Validate i18n locale files
+        run: |
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const dir = path.join("ui", "src", "locales");
+            const files = fs.readdirSync(dir).filter(f => f.endsWith(".json")).sort();
+            if (!files.includes("zh-CN.json") || !files.includes("en-US.json")) {
+              throw new Error("Missing base locale files zh-CN.json / en-US.json");
+            }
+            const base = JSON.parse(fs.readFileSync(path.join(dir, "zh-CN.json"), "utf8"));
+            const baseKeys = Object.keys(base).filter(k => k !== "_meta").sort();
+            for (const file of files) {
+              const data = JSON.parse(fs.readFileSync(path.join(dir, file), "utf8"));
+              if (!data._meta || typeof data._meta.name !== "string" || !data._meta.name.trim()) {
+                throw new Error(`${file}: missing _meta.name`);
+              }
+              const keys = Object.keys(data).filter(k => k !== "_meta");
+              const extra = keys.filter(k => !baseKeys.includes(k));
+              if (extra.length) {
+                throw new Error(`${file}: unknown keys not in zh-CN.json: ${extra.join(", ")}`);
+              }
+              if (file === "en-US.json") {
+                const missing = baseKeys.filter(k => !keys.includes(k));
+                if (missing.length) {
+                  throw new Error(`en-US.json missing keys: ${missing.join(", ")}`);
+                }
+              }
+            }
+            console.log(`Validated ${files.length} locale(s) with ${baseKeys.length} keys.`);
+          '
+      - name: Enforce zero #[allow(...)] attributes
+        run: |
+          if grep -rnE '#!?\[allow\(' crates/; then
+            echo "Found forbidden #[allow(...)] attribute" >&2
+            exit 1
+          fi
+
+  rust:
+    name: Rust Clippy, Tests & Boundaries (${{ matrix.arch }})
+    needs: frontend
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download built UI assets
+        uses: actions/download-artifact@v8
+        with:
+          name: ui-dist
+          path: ui/dist
+      - uses: ./.github/actions/setup-rust-linux
+        with:
+          rust-components: clippy
+          cache-key: ${{ matrix.arch }}
+      - name: Clippy (workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy (flatpak feature)
+        if: matrix.arch == 'x86_64'
+        run: cargo clippy -p hyperclix-ipc -p hyperclix-core -p hyperclixd -p hyperclix-ui --features flatpak --all-targets -- -D warnings
+      - name: Clippy (hyperclix-media without decode feature)
+        if: matrix.arch == 'x86_64'
+        run: cargo clippy -p hyperclix-media --no-default-features -- -D warnings
+      - name: Workspace tests
+        run: cargo test --workspace
+      - name: Flatpak feature tests
+        if: matrix.arch == 'x86_64'
+        run: cargo test -p hyperclix-ipc --features flatpak
+      - name: Enforce daemon dependency boundaries
+        if: matrix.arch == 'x86_64'
+        run: |
+          if cargo tree -p hyperclixd | grep -iE 'ffmpeg|alsa|gtk|webkit|tauri|xcb'; then
+            echo "Forbidden media/GUI/xcb dependency leaked into hyperclixd" >&2
+            exit 1
+          fi
+          if cargo tree -p hyperclix-p2pd | grep -iE 'ffmpeg|alsa|pipewire|gtk|webkit|tauri|xcb'; then
+            echo "Forbidden media/GUI/xcb dependency leaked into hyperclix-p2pd" >&2
+            exit 1
+          fi
