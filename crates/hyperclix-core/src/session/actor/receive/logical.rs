@@ -226,20 +226,46 @@ impl PhysicalActor {
             encrypted && connection.auth.complete(),
             "rejected unauthenticated link upgrade request"
         );
+        let is_server = self.upgrade.as_ref().is_some_and(|u| u.server);
         let frame = body
             .upgrade_frame()
-            .context("candidate Physical missing authenticated Introduction ACK")?;
-        ensure!(
-            upgrade::is_client_introduction_ack(frame)?,
-            "candidate Physical did not return Introduction ACK"
-        );
-        self.upgrade_event(
-            full,
-            connection.local,
-            connection.remote,
-            connection.outgoing,
-            frame,
-        );
+            .context("candidate Physical missing authenticated Introduction frame")?;
+        if is_server {
+            ensure!(
+                upgrade::is_client_introduction(frame)?,
+                "candidate Physical did not send ClientIntroduction"
+            );
+            let ack = LogicalBody::Ack {
+                status_code: Some(0),
+                user_data: Vec::new(),
+                tunnel_port: None,
+                upgrade: Some(upgrade::client_introduction_ack()),
+            };
+            let clear = ack.encode_inner();
+            let envelope = LogicalEnvelope {
+                local: connection.local,
+                remote: connection.remote,
+                full,
+                encrypted: true,
+                body: connection.auth.encrypt(&clear)?,
+            };
+            self.queue_on(1, &envelope.encode())?;
+            self.phase(&format!(
+                "server secondary ClientIntroduction authenticated full={full}; sent ClientIntroductionAck"
+            ));
+        } else {
+            ensure!(
+                upgrade::is_client_introduction_ack(frame)?,
+                "candidate Physical did not return Introduction ACK"
+            );
+            self.upgrade_event(
+                full,
+                connection.local,
+                connection.remote,
+                connection.outgoing,
+                frame,
+            );
+        }
         if connection.physical != 1 {
             connection.physical = 1;
             connection.upgrade = UpgradeState::None;
@@ -355,7 +381,22 @@ impl PhysicalActor {
                     &frame,
                 );
             }
-            LogicalBody::Close(_) => {
+            LogicalBody::Close(close) => {
+                tracing::info!(
+                    target: "session",
+                    "[session] LogicalClose full={full} service={} outgoing={} phase={} reason={:?}",
+                    connection.service,
+                    connection.outgoing,
+                    connection.phase,
+                    close.reason
+                );
+                if let Some(rtm) = &mut connection.rtm {
+                    let msg = format!("peer closed RTM channel (reason={:?})", close.reason);
+                    if let Some(reply) = rtm.reply.take() {
+                        let _ = reply.send(Err(anyhow::anyhow!(msg.clone())));
+                    }
+                    let _ = rtm.events_tx.send(crate::session::RtmEvent::Closed(msg));
+                }
                 return self.handle_close(connection, full).await;
             }
             _ => {}
@@ -494,6 +535,32 @@ impl PhysicalActor {
             connection.phase,
             upgrade.is_some()
         );
+        if connection.rtm.is_some() {
+            if status == 0 {
+                self.send_inner(connection, &LogicalBody::ack_ok(), true)?;
+                connection.phase = 3;
+                if let Some(rtm) = &mut connection.rtm
+                    && let (Some(reply), Some(events)) = (rtm.reply.take(), rtm.events_rx.take())
+                {
+                    let _ = reply.send(Ok(crate::session::RtmChannel {
+                        full,
+                        commands: self.session.inner.commands.clone(),
+                        events,
+                        closed: false,
+                    }));
+                }
+                return Ok(true);
+            }
+            if let Some(rtm) = &mut connection.rtm
+                && let Some(reply) = rtm.reply.take()
+            {
+                let _ = reply.send(Err(anyhow::anyhow!(
+                    "phone rejected RTM service {}: {status}",
+                    connection.service
+                )));
+            }
+            return Ok(false);
+        }
         if status != 0 {
             if let Some(reply) = connection.reply.take() {
                 let _ = reply.send(Err(anyhow::anyhow!(
@@ -606,6 +673,10 @@ impl PhysicalActor {
                     &frame,
                 );
             }
+            connection.phase = 3;
+            return Ok(true);
+        }
+        if connection.rtm.is_some() {
             connection.phase = 3;
             return Ok(true);
         }

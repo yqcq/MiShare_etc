@@ -12,6 +12,21 @@ pub fn encode_user_info(platform: u32, user_data: &str) -> Vec<u8> {
         platform: Some(platform),
         package_name: Some(b"org.xconnect.lab".to_vec()),
         user_data: (!user_data.is_empty()).then(|| user_data.as_bytes().to_vec()),
+        capability: None,
+        version: Some(1),
+        quick_peer_port: None,
+    }
+    .encode_to_vec()
+}
+
+/// Encode `UserInfo` including the 29-byte Lyra capability descriptor (tag 5)
+/// required by `com.xiaomi.bluetooth:LyraAccountApService`.
+pub fn encode_user_info_with_capability(platform: u32, user_data: &str, capability: &[u8]) -> Vec<u8> {
+    UserInfo {
+        platform: Some(platform),
+        package_name: Some(b"org.xconnect.lab".to_vec()),
+        user_data: (!user_data.is_empty()).then(|| user_data.as_bytes().to_vec()),
+        capability: (!capability.is_empty()).then(|| capability.to_vec()),
         version: Some(1),
         quick_peer_port: None,
     }
@@ -258,5 +273,24 @@ impl LogicalEnvelope {
             encrypted: frame.encrypted(),
             body: frame.body.unwrap_or_default(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::encode_user_info_with_capability;
+
+    #[test]
+    fn user_info_with_capability_matches_verified_wire_bytes() {
+        let cap: [u8; 29] = [
+            0x01, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x15, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x04, 0x00, 0x00, 0xff, 0x00, 0x00, 0x06, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x01,
+        ];
+        let encoded = encode_user_info_with_capability(2, "", &cap);
+        assert_eq!(
+            hex::encode(encoded),
+            "080212106f72672e78636f6e6e6563742e6c61622a1d0100ffff0000001500030000000000040000ff000006000100000001013001"
+        );
     }
 }

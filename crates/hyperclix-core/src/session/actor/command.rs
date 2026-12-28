@@ -34,6 +34,55 @@ impl PhysicalActor {
                 let result = self.cancel_active_link_upgrade().await;
                 let _ = reply.send(result);
             }
+            Command::SendLinkUpgradeFrame {
+                full,
+                frame,
+                envelope,
+                reply,
+            } => {
+                let result = (|| -> Result<()> {
+                    let mut connection = self
+                        .connections
+                        .remove(&full)
+                        .context("upgrade Logical not found")?;
+                    let body = match envelope {
+                        1 => LogicalBody::Ack {
+                            status_code: None,
+                            user_data: Vec::new(),
+                            tunnel_port: None,
+                            upgrade: Some(frame),
+                        },
+                        2 => LogicalBody::Ack {
+                            status_code: Some(0),
+                            user_data: Vec::new(),
+                            tunnel_port: None,
+                            upgrade: Some(frame),
+                        },
+                        3 => LogicalBody::ServiceResponse {
+                            response: crate::protocol::messages::lyra::make_service_response(
+                                0,
+                                Vec::new(),
+                                None,
+                            ),
+                            upgrade: Some(frame),
+                        },
+                        4 => LogicalBody::ServiceResponse {
+                            response: crate::protocol::messages::lyra::make_service_response(
+                                0,
+                                Vec::new(),
+                                Some(1),
+                            ),
+                            upgrade: Some(frame),
+                        },
+                        _ => LogicalBody::Upgrade(frame),
+                    };
+                    let send_res = self.send_inner(&mut connection, &body, true);
+                    self.connections.insert(full, connection);
+                    send_res?;
+                    Ok(())
+                })();
+                let _ = reply.send(result);
+            }
             Command::UpgradePhysical { params, reply } => {
                 let mut reply = Some(reply);
                 if let Err(error) = self.start_upgrade_physical(*params, &mut reply) {
@@ -42,6 +91,19 @@ impl PhysicalActor {
                         let _ = reply.send(Err(error));
                     }
                 }
+            }
+            Command::RetireSecondary { reason, reply } => {
+                let res = if let Some(secondary) = self.secondary.as_ref() {
+                    let close_frame = crate::protocol::messages::lyra::PhysicalFrame::close(
+                        crate::common::epoch_ms(),
+                    );
+                    let _ = secondary.queue(&close_frame.encode());
+                    let _ = secondary.flush().await;
+                    self.retire_secondary(&reason).await
+                } else {
+                    Ok(())
+                };
+                let _ = reply.send(res);
             }
             Command::Open {
                 service,
@@ -95,6 +157,81 @@ impl PhysicalActor {
                 };
                 self.connections.insert(full, connection);
                 result?;
+            }
+            Command::OpenRtm {
+                service,
+                trust,
+                user_data,
+                timeout,
+                reply,
+            } => {
+                let res = self.start_logical(
+                    &service,
+                    trust,
+                    self.session.sdk_platform(),
+                    "",
+                    timeout,
+                    &mut None,
+                );
+                match res {
+                    Ok(full) => {
+                        if let Some(conn) = self.connections.get_mut(&full) {
+                            let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
+                            conn.user_data = user_data;
+                            conn.rtm = Some(super::RtmState {
+                                reply: Some(reply),
+                                events_tx,
+                                events_rx: Some(events_rx),
+                            });
+                        } else {
+                            let _ = reply.send(Err(anyhow::anyhow!(
+                                "RTM logical connection vanished after start"
+                            )));
+                        }
+                    }
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                    }
+                }
+            }
+            Command::SendRtm {
+                full,
+                payload,
+                reply,
+            } => {
+                let res = (|| -> Result<()> {
+                    let conn = self
+                        .connections
+                        .get(&full)
+                        .context("RTM logical channel not found")?;
+                    ensure!(conn.rtm.is_some(), "logical channel is not an RTM channel");
+                    ensure!(conn.auth.complete(), "RTM channel not authenticated");
+                    let slot = if conn.peer_local != 0 {
+                        conn.peer_local
+                    } else {
+                        conn.remote
+                    };
+                    let encrypted = conn.auth.encrypt(&payload)?;
+                    let frame = crate::protocol::messages::data::DataFrame {
+                        kind: crate::protocol::messages::data::DataKind::Networking,
+                        slot,
+                        encrypted: true,
+                        payload: encrypted,
+                    }
+                    .encode();
+                    self.queue_on(conn.physical, &frame)
+                })();
+                let _ = reply.send(res);
+            }
+            Command::CloseRtm { full } => {
+                if let Some(conn) = self.connections.remove(&full) {
+                    if conn.rtm.is_some() && self.physical_active(conn.physical) {
+                        let _ = self.queue_on(
+                            conn.physical,
+                            &close_frame(conn.local, conn.remote, full),
+                        );
+                    }
+                }
             }
             Command::Close(reply) => self.begin_close(reply).await?,
         }
@@ -216,6 +353,8 @@ impl PhysicalActor {
             local,
             peer,
             direct_group,
+            server,
+            initial_dgram,
             timeout,
         } = params;
         let result = (|| -> Result<()> {
@@ -236,19 +375,25 @@ impl PhysicalActor {
             } else {
                 crate::session::LinkKind::Lan
             };
-            let secondary: Box<dyn Link> = Box::new(crate::transport::lan::LanLink::with_medium(
-                io, kind, medium,
-            )?);
-            secondary.queue(
-                &physical_sync(
-                    self.session.account(),
-                    &self.session.inner.options.device_name,
-                    self.session.account().device_type,
+            let secondary: Box<dyn Link> =
+                Box::new(crate::transport::lan::LanLink::with_medium_and_initial(
+                    io,
+                    kind,
                     medium,
-                    self.session.inner.options.wifi_capabilities.as_ref(),
-                )
-                .encode(),
-            )?;
+                    initial_dgram.as_deref(),
+                )?);
+            if !server {
+                secondary.queue(
+                    &physical_sync(
+                        self.session.account(),
+                        &self.session.inner.options.device_name,
+                        self.session.account().device_type,
+                        medium,
+                        self.session.inner.options.wifi_capabilities.as_ref(),
+                    )
+                    .encode(),
+                )?;
+            }
             let reply = reply.take().context("missing upgrade reply channel")?;
             self.session
                 .lifecycle()
@@ -265,6 +410,7 @@ impl PhysicalActor {
                 peer,
                 previous_route: (self.session.local_ip(), self.session.peer_ip()),
                 deadline: Instant::now() + timeout,
+                server,
                 introduced: false,
                 reply,
             });

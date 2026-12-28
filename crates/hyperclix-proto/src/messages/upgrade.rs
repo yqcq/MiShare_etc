@@ -154,6 +154,22 @@ impl UpgradeFrameKind {
     }
 }
 
+/// True when `data` is a client-introduction frame.
+pub fn is_client_introduction(data: &[u8]) -> Result<bool> {
+    let frame = pb::LinkUpgradeFrame::decode(data)?;
+    Ok(frame.upgrade_type() == UpgradeFrameKind::ClientIntroduction as u64)
+}
+
+/// Build an empty `ClientIntroductionAck` frame.
+pub fn client_introduction_ack() -> Vec<u8> {
+    pb::LinkUpgradeFrame {
+        upgrade_type: Some(UpgradeFrameKind::ClientIntroductionAck as u64),
+        client_introduction_ack: Some(pb::ClientIntroductionAck {}),
+        ..Default::default()
+    }
+    .encode_to_vec()
+}
+
 /// True when `data` is a client-introduction acknowledgement frame.
 pub fn is_client_introduction_ack(data: &[u8]) -> Result<bool> {
     let frame = pb::LinkUpgradeFrame::decode(data)?;
@@ -202,6 +218,83 @@ pub fn query(address: &str, medium: UpgradeMedium) -> Vec<u8> {
             can_be_client: Some(1),
             flag4: medium.is_p2p().then_some(1),
             roles: medium.is_p2p().then(gc_only_role_frame),
+        }),
+        ..Default::default()
+    }
+    .encode_to_vec()
+}
+
+/// Build a GO-only `ServerQuery` (`can_be_server = true`, `role_pair_type = 2`).
+pub fn query_go(address: &str) -> Vec<u8> {
+    pb::LinkUpgradeFrame {
+        upgrade_type: Some(UpgradeFrameKind::ServerQuery as u64),
+        server_query: Some(pb::ServerQuery {
+            config: Some(client_config(address, UpgradeMedium::P2p)),
+            can_be_server: Some(1),
+            can_be_client: None,
+            flag4: None,
+            roles: Some(pb::P2pRolePairs {
+                medium: Some(0x20),
+                role_pair_types: Some(0x20),
+                entries: vec![pb::P2pRolePairInfo {
+                    role_pair_type: Some(2),
+                    can_be_server: Some(1),
+                    can_be_client: None,
+                    c_link_client_type: Some(0x20),
+                    c_link_server_type: Some(1),
+                    s_link_client_type: Some(0x20),
+                    s_link_server_type: Some(1),
+                }],
+            }),
+        }),
+        ..Default::default()
+    }
+    .encode_to_vec()
+}
+
+/// Build a P2P GO `ServerAvailable` frame advertising a hosted WFD Group Owner.
+#[allow(clippy::too_many_arguments)]
+pub fn server_available_p2p(
+    server_id: &[u8],
+    ssid: &str,
+    password: &str,
+    channel: u32,
+    kcp_ip: Ipv4Addr,
+    kcp_port: u16,
+    server_mac: &str,
+) -> Vec<u8> {
+    pb::LinkUpgradeFrame {
+        upgrade_type: Some(UpgradeFrameKind::ServerAvailable as u64),
+        server_available: Some(pb::ServerAvailable {
+            config: Some(pb::MediumConfig {
+                medium: Some(0x20),
+                lan_kcp: None,
+                wifi: Some(pb::WifiGroupConfig {
+                    ssid: Some(ssid.to_owned()),
+                    password: Some(password.to_owned()),
+                    channel: Some(channel),
+                    kcp: Some(pb::KcpEndpoint {
+                        ip: Some(kcp_ip.to_string()),
+                        port: Some(u32::from(kcp_port)),
+                    }),
+                    client_ip: None,
+                    server_mac: Some(server_mac.to_owned()),
+                }),
+            }),
+            server_id: Some(server_id.to_vec()),
+            roles: Some(pb::P2pRolePairs {
+                medium: Some(0x20),
+                role_pair_types: Some(0x20),
+                entries: vec![pb::P2pRolePairInfo {
+                    role_pair_type: Some(2),
+                    can_be_server: Some(1),
+                    can_be_client: None,
+                    c_link_client_type: Some(0x20),
+                    c_link_server_type: Some(1),
+                    s_link_client_type: Some(0x20),
+                    s_link_server_type: Some(1),
+                }],
+            }),
         }),
         ..Default::default()
     }

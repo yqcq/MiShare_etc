@@ -1,5 +1,36 @@
 # HyperClix Windows Release Notes
 
+## v1.1.0-win.3 (2026-12-29)
+
+### Added
+- **Concurrent 5 GHz Wi-Fi Direct (`PC = GO`, `Phone = GC`) without disconnecting PC/phone from existing Wi-Fi**:
+  - Added WinRT `WiFiDirectAdvertisementPublisher` (`LegacySettings` + `WiFiDirectConnectionListener` + vendor IE) and RAII `IntelPieChannelGuard` (`crates/hyperclix-core/src/transport/intel_pie_win.rs`) to steer Intel Wi-Fi Direct GO onto preferred 5 GHz channel **149** via `MurocApi.dll` (no admin privileges or extra drivers).
+  - Added dynamic Windows P2P virtual adapter MAC detection (`detect_windows_p2p_mac`) via `GetAdaptersInfo`, replacing the hardcoded `00:00:00:00:00:00` placeholder.
+  - Added server-side physical/logical upgrade flow (`upgrade_as_go`, `PhysicalBody::SyncRequest` / `sync_reply`, `ClientIntroduction` → `ClientIntroductionAck`, `LanLink::with_medium_and_initial`, and `Command::RetireSecondary` / `downgrade_to_primary`).
+  - Added `connect-p2p` (and diagnostic `probe-p2p`) CLI commands in `hyperclix-win-cli`.
+- **Smart Power & Connection UX (`智能省电` + 3-minute auto-downgrade)**:
+  - Replaced the old double BLE handshake with a single-handshake flow (`scan_ble_fast` early exit + 2s `probe_lan_fast` keeping BLE open + in-memory `isolated_nets` negative cache for AP-isolated networks).
+  - Added `ConnectionPolicy` (`SmartPower` default / `PreferDirect` / `BleOnly`) and configurable `p2p_idle_timeout_secs` (default `180s`) in `hyperclix-win-gui` settings.
+  - Added one-click `升为高速直连` / `降回 BLE 省电` controls, live mode indicators (`BLE 省电待机` / `低功耗 LAN` / `5G 并发直连`), on-demand auto-upgrade when sending MiShare files, and idle auto-downgrade back to BLE.
+  - Added graceful backend `UiCommand::Shutdown` handling on exit so active P2P links retire cleanly.
+- **Virtual Adapter Filtering**:
+  - Filtered virtual/VPN/loopback/tunnel adapters (e.g., VMware/VirtualBox/Hyper-V/WSL/TAP/TUN) during LAN discovery and IP selection in `crates/hyperclix-core/src/transport/discovery.rs`.
+
+### Fixed
+- Wired `app-version` in `hyperclix-win-gui/ui/app.slint` dynamically to `env!("CARGO_PKG_VERSION")` so the GUI always shows the actual release version.
+- Fixed Slint layout warning on the vertical spacer/icon alignment in `app.slint`.
+- Removed unused `tx` warning in `on_close_requested` (`hyperclix-win-gui/src/main.rs`).
+
+## v1.1.0-win.2 (2026-12-28)
+
+### Added
+- **Remote phone hotspot activation over pure BLE (`com.xiaomi.bluetooth:LyraAccountApService`)**:
+  - Added optional `UserInfo.capability` (tag 5) and `encode_user_info_with_capability` in `hyperclix-proto` (no `XiaomiPcManager.exe` spoofing required).
+  - Added clean internal encrypted `RtmChannel` in `hyperclix-core::session` (no payload hex logging).
+  - Added `hyperclix-core::hotspot` (`query_phone_net_status`, `request_start_hotspot`, `request_start_hotspot_with_options`) with password-redacted `Debug` and unit tests.
+  - Wired `hyperclix-win-gui`'s「连手机热点」button to remotely start the phone hotspot over BLE, join via a temporary WLAN XML profile (deleted immediately after `netsh wlan add profile`), wait for the default gateway, and connect directly to LAN KCP (with fallback to saved hotspot SSID).
+  - Added `dump-services`, `hotspot-status`, and `start-hotspot` (password redacted unless `--show-password`) commands to `hyperclix-win-cli`.
+
 ## v1.1.0-win.1 (2026-12-28)
 
 First tagged Windows release of HyperClix (`windows-port` branch, based on upstream `f9e1dc6` / `v1.1.0`).

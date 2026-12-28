@@ -23,12 +23,14 @@ pub mod proximity {
         Advertisement, BleDevice, NearbyOptions, NearbyScanner, is_ble_unreachable,
     };
     pub use crate::transport::upgrade::{UpgradeClient, UpgradeTarget};
+    #[cfg(target_os = "windows")]
+    pub use crate::transport::upgrade::WinDirectGo;
 }
 
 pub const DEFAULT_DEVICE_NAME: &str = "Linux PC";
 
 pub use crate::common::{Error, Result, paths};
-pub use crate::features::{apps, calling, camera, clipboard, desktop, mishare, relay};
+pub use crate::features::{apps, calling, camera, clipboard, desktop, hotspot, mishare, relay};
 pub use crate::identity::{
     Account, AccountRecord, AccountStore, Credentials, DeviceProfile, QrLogin, ServiceRegion,
 };

@@ -42,6 +42,7 @@ fn main() -> anyhow::Result<()> {
     let quitting_flag = Arc::new(AtomicBool::new(false));
 
     let app = AppWindow::new()?;
+    app.set_app_version(env!("CARGO_PKG_VERSION").into());
     app.set_devices(ModelRc::new(VecModel::<DeviceItem>::default()));
     app.set_clipboard_history(ModelRc::new(VecModel::<ClipboardEntry>::default()));
     app.set_transfer_history(ModelRc::new(VecModel::<TransferEntry>::default()));
@@ -55,6 +56,8 @@ fn main() -> anyhow::Result<()> {
         app.set_auto_clipboard(s.auto_clipboard);
         app.set_always_receive_mishare(s.always_receive_mishare);
         app.set_auto_connect(s.auto_connect);
+        app.set_connection_policy_index(s.connection_policy.to_index());
+        app.set_p2p_idle_timeout_index(settings::idle_timeout_to_index(s.p2p_idle_timeout_secs));
         app.set_preferred_device_label(
             if s.preferred_device_addr.is_empty() {
                 String::new()
@@ -88,6 +91,8 @@ fn main() -> anyhow::Result<()> {
             auto_clipboard: s.auto_clipboard,
             always_receive_mishare: s.always_receive_mishare,
             auto_connect: s.auto_connect,
+            connection_policy: s.connection_policy,
+            p2p_idle_timeout_secs: s.p2p_idle_timeout_secs,
             preferred_device_addr: s.preferred_device_addr.clone(),
             preferred_device_name: s.preferred_device_name.clone(),
             hotspot_ssid: s.hotspot_ssid.clone(),
@@ -266,7 +271,6 @@ fn main() -> anyhow::Result<()> {
             }
             tray::TrayAction::Exit => {
                 quit_flag.store(true, Ordering::Relaxed);
-                let _ = tx.send(UiCommand::Shutdown);
                 let _ = slint::invoke_from_event_loop(|| {
                     let _ = slint::quit_event_loop();
                 });
@@ -280,7 +284,6 @@ fn main() -> anyhow::Result<()> {
         let weak = app.as_weak();
         let min_flag = minimize_to_tray_flag.clone();
         let quit_flag = quitting_flag.clone();
-        let tx = cmd_tx.clone();
         app.window().on_close_requested(move || {
             if !quit_flag.load(Ordering::Relaxed) && min_flag.load(Ordering::Relaxed) {
                 if let Some(ui) = weak.upgrade() {
@@ -288,7 +291,7 @@ fn main() -> anyhow::Result<()> {
                 }
                 CloseRequestResponse::KeepWindowShown
             } else {
-                let _ = tx.send(UiCommand::Shutdown);
+                let _ = slint::quit_event_loop();
                 CloseRequestResponse::HideWindow
             }
         });
@@ -579,6 +582,66 @@ fn main() -> anyhow::Result<()> {
         });
     }
     {
+        let tx = cmd_tx.clone();
+        app.on_upgrade_to_direct(move || {
+            let _ = tx.send(UiCommand::UpgradeToDirect);
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        app.on_downgrade_to_ble(move || {
+            let _ = tx.send(UiCommand::DowngradeToBle);
+        });
+    }
+    {
+        let weak = app.as_weak();
+        let cfg = gui_settings.clone();
+        let tx = cmd_tx.clone();
+        app.on_change_connection_policy(move |idx| {
+            let policy = settings::ConnectionPolicy::from_index(idx);
+            {
+                let mut s = cfg.borrow_mut();
+                s.connection_policy = policy;
+                let _ = settings::save(&s);
+            }
+            let _ = tx.send(UiCommand::SetConnectionPolicy(policy));
+            if let Some(ui) = weak.upgrade() {
+                ui.set_connection_policy_index(policy.to_index());
+                ui.set_status_level(1);
+                let label = match policy {
+                    settings::ConnectionPolicy::SmartPower => "智能省电（按需直连）",
+                    settings::ConnectionPolicy::PreferDirect => "高速直连优先",
+                    settings::ConnectionPolicy::BleOnly => "仅 BLE（极低功耗）",
+                };
+                ui.set_status_text(format!("已切换连接策略：{label}").into());
+            }
+        });
+    }
+    {
+        let weak = app.as_weak();
+        let cfg = gui_settings.clone();
+        let tx = cmd_tx.clone();
+        app.on_change_p2p_idle_timeout(move |idx| {
+            let secs = settings::idle_timeout_from_index(idx);
+            {
+                let mut s = cfg.borrow_mut();
+                s.p2p_idle_timeout_secs = secs;
+                let _ = settings::save(&s);
+            }
+            let _ = tx.send(UiCommand::SetP2pIdleTimeout(secs));
+            if let Some(ui) = weak.upgrade() {
+                ui.set_p2p_idle_timeout_index(settings::idle_timeout_to_index(secs));
+                ui.set_status_level(1);
+                let msg = if secs == 0 {
+                    "已关闭 Wi-Fi Direct 空闲自动降级".to_owned()
+                } else {
+                    format!("已设置 Wi-Fi Direct 空闲 {} 分钟后自动降回 BLE", secs / 60)
+                };
+                ui.set_status_text(msg.into());
+            }
+        });
+    }
+    {
         let weak = app.as_weak();
         let cfg = gui_settings.clone();
         let tx = cmd_tx.clone();
@@ -640,7 +703,9 @@ fn main() -> anyhow::Result<()> {
         slint::run_event_loop_until_quit()?;
     }
 
-    let _ = cmd_tx.send(UiCommand::Shutdown);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let _ = cmd_tx.send(UiCommand::Shutdown(done_tx));
+    let _ = done_rx.recv_timeout(std::time::Duration::from_secs(4));
     drop(tray_holder);
     Ok(())
 }

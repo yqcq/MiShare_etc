@@ -20,6 +20,11 @@ impl PhysicalActor {
         physical_id: u8,
     ) -> Result<()> {
         match frame.body {
+            PhysicalBody::SyncRequest(sync)
+                if physical_id == 1 && self.upgrade.as_ref().is_some_and(|u| u.server) =>
+            {
+                self.handle_server_upgrade_sync(sync, physical_id)?;
+            }
             PhysicalBody::SyncReply(sync) if physical_id == 1 => {
                 self.handle_upgrade_sync(sync, physical_id).await?;
             }
@@ -47,6 +52,33 @@ impl PhysicalActor {
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    fn handle_server_upgrade_sync(
+        &mut self,
+        sync: crate::protocol::messages::lyra::PhysicalSync,
+        physical_id: u8,
+    ) -> Result<()> {
+        let upgrade = self
+            .upgrade
+            .as_ref()
+            .context("no pending server P2P Logical to attach")?;
+        let full = upgrade.full;
+        let medium = sync.medium().max(crate::session::MEDIUM_P2P);
+        let device = crate::session::device::physical_device(
+            self.session.account(),
+            &self.session.inner.options.device_name,
+            self.session.account().device_type,
+            crate::session::MEDIUM_LAN | medium,
+            self.session.inner.options.wifi_capabilities.as_ref(),
+        );
+        let reply = PhysicalFrame::sync_reply(epoch_ms(), device, medium);
+        self.queue_on(physical_id, &reply.encode())?;
+        self.upgrade.as_mut().unwrap().introduced = true;
+        self.phase(&format!(
+            "server secondary PhysicalSync received full={full} medium={medium}, sent PhysicalSyncReply"
+        ));
         Ok(())
     }
 

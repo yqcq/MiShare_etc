@@ -5,9 +5,11 @@ mod physical;
 pub use logical::{
     AuthExchange, LogicalBody, LogicalClose, LogicalEnvelope, LogicalFrame, LogicalSync,
     ServiceRequest, ServiceResponse, decode_quick_peer_port, encode_user_info,
-    make_service_request, make_service_response,
+    encode_user_info_with_capability, make_service_request, make_service_response,
 };
-pub use physical::{PhysicalBody, PhysicalFrame, PhysicalHeartbeatAck, PhysicalSyncReply};
+pub use physical::{
+    PhysicalBody, PhysicalFrame, PhysicalHeartbeatAck, PhysicalSync, PhysicalSyncReply,
+};
 
 use crate::wire::lyra as pb;
 use prost::Message as _;

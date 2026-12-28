@@ -56,9 +56,19 @@ windows = { version = "0.58", features = [
     "Devices_Bluetooth",
     "Devices_Bluetooth_Advertisement",
     "Devices_Bluetooth_GenericAttributeProfile",
+    "Devices_Enumeration",
+    "Devices_WiFiDirect",
     "Foundation",
     "Foundation_Collections",
+    "Networking",
+    "Networking_Connectivity",
+    "Networking_NetworkOperators",
+    "Security_Credentials",
     "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
 ] }
 
 [build-dependencies]
