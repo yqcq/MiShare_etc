@@ -85,6 +85,20 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="1.2.0" date="2026-12-28">
+      <url type="details">https://github.com/ZeroFormStudio/HyperClix/releases/tag/v1.2.0</url>
+      <description>
+        <ul>
+          <li>readme: Rewrite bilingual README (zh-CN default + English)</li>
+          <li>readme: Fix markdown code spans in MiShare_etc header</li>
+          <li>Merge rewritten bilingual README into main</li>
+          <li>Update README.md</li>
+          <li>Merge windows-port (v1.1.0-win.3) into main</li>
+          <li>Merge windows-port (v1.1.0-win.1) into main</li>
+          <li>Initial commit</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.1.0" date="2026-12-25">
       <url type="details">https://github.com/ZeroFormStudio/HyperClix/releases/tag/v1.1.0</url>
       <description>
