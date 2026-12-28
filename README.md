@@ -2,10 +2,10 @@
 
 基于开源项目 [ZeroFormStudio/HyperClix](https://github.com/ZeroFormStudio/HyperClix)（MIT）的轻量化 Windows 移植版，致力于在 Windows 上实现小米澎湃互联 / 小米电脑管家核心功能。
 
-- **当前版本**：\1.1.0-win.1\（分支：\windows-port\ → 已合并至 \main\）
+- **当前版本**：`v1.1.0-win.1`（分支：`windows-port` → 已合并至 `main`）
 - **Windows 开发文档与架构说明**：[docs/windows-port.md](docs/windows-port.md)
 - **Windows 版本变更记录**：[docs/windows-changelog.md](docs/windows-changelog.md)
-- **主要能力**：WinRT BLE 免配对发现与 \BLE → LAN\ 握手（支持手机热点网关自动探测）、双向跨设备剪贴板、MiShare 文件互传（支持接收常开）、启动自动连接、一键连手机热点、Slint 轻量浅色 GUI、系统托盘与开机自启动。
+- **主要能力**：WinRT BLE 免配对发现与 `BLE → LAN` 握手（支持手机热点网关自动探测）、双向跨设备剪贴板、MiShare 文件互传（支持接收常开）、启动自动连接、一键连手机热点、Slint 轻量浅色 GUI、系统托盘与开机自启动。
 
 ---
 # HyperClix
