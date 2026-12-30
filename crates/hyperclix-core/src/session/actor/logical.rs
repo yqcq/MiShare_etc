@@ -435,6 +435,9 @@ impl PhysicalActor {
         let region = device.region().to_owned();
         *self.session.inner.peer_services.lock().unwrap() =
             device.services_map().into_iter().collect();
+        if let Some(key) = device.adv_key_bytes() {
+            *self.session.inner.peer_adv_key.lock().unwrap() = Some(key);
+        }
         let lan_ip = device.lan_ip_addr();
         let lan_port = device.lan_port_u16();
         let wifi_ssid = device.wifi_ssid_str();

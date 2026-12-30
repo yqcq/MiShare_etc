@@ -26,6 +26,7 @@ const UUID_FC66: u16 = 0xFC66;
 const AD_TYPE_SHORT_LOCAL_NAME: u8 = 0x08;
 const AD_TYPE_COMPLETE_LOCAL_NAME: u8 = 0x09;
 const AD_TYPE_SERVICE_DATA_16: u8 = 0x16;
+const AD_TYPE_MANUFACTURER_DATA: u8 = 0xFF;
 
 #[derive(Clone, Debug)]
 pub struct NearbyOptions {
@@ -474,4 +475,128 @@ impl Drop for NearbyScanner {
     fn drop(&mut self) {
         self.stop.send_replace(true);
     }
+}
+
+/// Continuously listen for encrypted Xiaomi/Lyra BLE extended advertisements (`0x038F` / `0xA2`)
+/// using Passive scanning (minimal radio power) and deliver decoded `universalClipboard` events.
+///
+/// Uses `key_store` dynamically so newly learned `adv_key` values take effect immediately without
+/// restarting the watcher. Stops cleanly when `stop` becomes `true`.
+pub async fn watch_adv_clipboard(
+    account_uid: String,
+    key_store: super::adv_msg::AdvKeyStore,
+    mut stop: watch::Receiver<bool>,
+    on_event: Arc<dyn Fn(super::adv_msg::BleAdvClipboardEvent) + Send + Sync>,
+) -> Result<()> {
+    let filter = super::adv_msg::account_filter(&account_uid);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<super::adv_msg::EncryptedAdvMessage>();
+
+    let watcher = BluetoothLEAdvertisementWatcher::new()
+        .context("create Windows BLE passive advertisement watcher")?;
+    let _ = watcher.SetAllowExtendedAdvertisements(true);
+    // Passive scanning receives extended advertisements without sending active scan requests.
+    watcher
+        .SetScanningMode(BluetoothLEScanningMode::Passive)
+        .context("set BLE scanning mode to Passive")?;
+
+    let token = watcher.Received(&TypedEventHandler::<
+        BluetoothLEAdvertisementWatcher,
+        BluetoothLEAdvertisementReceivedEventArgs,
+    >::new(move |_sender, args| {
+        let Some(args) = args else {
+            return Ok(());
+        };
+        let adv_payload = args.Advertisement()?;
+        let sections_raw = adv_payload.DataSections()?;
+        let count = sections_raw.Size()?;
+        for i in 0..count {
+            let Ok(section) = sections_raw.GetAt(i) else {
+                continue;
+            };
+            let Ok(data_type) = section.DataType() else {
+                continue;
+            };
+            if data_type != AD_TYPE_MANUFACTURER_DATA {
+                continue;
+            }
+            let Ok(buffer) = section.Data() else {
+                continue;
+            };
+            let Ok(bytes) = read_buffer(&buffer) else {
+                continue;
+            };
+            if let Some(msg) = super::adv_msg::parse_encrypted_adv(&bytes, Some(filter)) {
+                let _ = tx.send(msg);
+            }
+        }
+        Ok(())
+    }))?;
+
+    watcher
+        .Start()
+        .context("start passive BLE clipboard advertisement watcher")?;
+    tracing::info!(
+        target: "clipboard",
+        "[clipboard] passive WinRT BLE extended-adv clipboard watcher started"
+    );
+
+    let mut dedup = super::adv_msg::AdvMessageDedup::default();
+    loop {
+        if *stop.borrow() {
+            break;
+        }
+        tokio::select! {
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    break;
+                }
+            }
+            msg = rx.recv() => match msg {
+                Some(msg) => {
+                    let short_id = msg.short_id();
+                    let Some(key) = key_store.get(&short_id) else {
+                        tracing::debug!(
+                            target: "clipboard",
+                            "[clipboard] BLE adv 0xA2 from {short_id} ignored: no cached adv_key"
+                        );
+                        continue;
+                    };
+                    match super::adv_msg::decode_clipboard_from_adv(&msg, &key) {
+                        Ok(events) => {
+                            for ev in events {
+                                if dedup.should_deliver(&ev) {
+                                    tracing::info!(
+                                        target: "clipboard",
+                                        "[clipboard] BLE adv clipboard received: device={} msg_seq={} clip_seq={} inline={} len={}",
+                                        ev.device_id,
+                                        ev.msg_seq,
+                                        ev.metadata.sequence,
+                                        ev.inline.is_some(),
+                                        ev.metadata.extended.len()
+                                    );
+                                    on_event(ev);
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            tracing::debug!(
+                                target: "clipboard",
+                                "[clipboard] BLE adv 0xA2 decrypt failed for {short_id} (iv_short={}): {err:#}",
+                                msg.iv_short()
+                            );
+                        }
+                    }
+                }
+                None => break,
+            }
+        }
+    }
+
+    let _ = watcher.Stop();
+    let _ = watcher.RemoveReceived(token);
+    tracing::info!(
+        target: "clipboard",
+        "[clipboard] passive WinRT BLE extended-adv clipboard watcher stopped"
+    );
+    Ok(())
 }

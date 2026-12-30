@@ -1,6 +1,6 @@
 //! UniversalClipboard metadata on MessageCenter topic 2, content on its SDK channel.
 mod channel_file;
-mod fetch;
+pub(crate) mod fetch;
 mod mime;
 mod serve;
 

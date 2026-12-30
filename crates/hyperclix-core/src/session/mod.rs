@@ -150,6 +150,7 @@ struct SessionInner {
     peer_lan: Mutex<Option<PeerLanInfo>>,
     peer_lan_port: Mutex<Option<u16>>,
     peer_services: Mutex<BTreeMap<String, Vec<u8>>>,
+    peer_adv_key: Mutex<Option<[u8; 32]>>,
     peer_networking_raw: Mutex<Option<Vec<u8>>>,
     region: Mutex<String>,
     cast: Arc<CastPool>,

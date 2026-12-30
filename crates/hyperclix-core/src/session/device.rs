@@ -104,6 +104,7 @@ pub(super) fn network_device(account: &Account, o: &ConnectOptions) -> Result<Ne
         full_id: Some(account.full_id().into_bytes()),
         account_id: Some(account.account_id().into_bytes()),
         service_version: None,
+        adv_key: None,
         services,
         group: Some(group),
         region: o.build_region.clone(),

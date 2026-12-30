@@ -49,6 +49,7 @@ message NetworkDevice {
   optional bytes full_id = 3;
   optional bytes account_id = 4;
   optional uint64 service_version = 8;
+  optional bytes adv_key = 13;
   repeated DeviceService services = 14;
   optional DeviceGroupOuter group = 15;
   optional string region = 19;

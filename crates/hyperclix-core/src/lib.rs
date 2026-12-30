@@ -19,9 +19,16 @@ pub use hyperclix_proto as protocol;
 
 /// Public near-field facade. The implementation lives in `transport`.
 pub mod proximity {
+    pub use crate::transport::ble::adv_msg::{
+        AdvKeyStore, AdvMessageDedup, BleAdvClipboardEvent, EncryptedAdvMessage,
+        account_filter, decode_adv_topics, decode_clipboard_from_adv, decrypt_adv_message,
+        parse_encrypted_adv,
+    };
     pub use crate::transport::ble::{
         Advertisement, BleDevice, NearbyOptions, NearbyScanner, is_ble_unreachable,
     };
+    #[cfg(target_os = "windows")]
+    pub use crate::transport::ble::watch_adv_clipboard;
     pub use crate::transport::upgrade::{UpgradeClient, UpgradeTarget};
     #[cfg(target_os = "windows")]
     pub use crate::transport::upgrade::WinDirectGo;

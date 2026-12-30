@@ -22,6 +22,65 @@ pub const KIND_FILE_FAILURE: u64 = 5;
 pub const KIND_HISTORY_REQUEST: u64 = 6;
 pub const KIND_HISTORY_RESPONSE: u64 = 7;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawTopicItem {
+    pub id: u8,
+    pub flags: u8,
+    pub base: Vec<u8>,
+    pub extended: Vec<u8>,
+}
+
+impl RawTopicItem {
+    pub fn msg_seq(&self) -> u8 {
+        self.flags & 0x0f
+    }
+}
+
+/// Decode concatenated MessageCenter topic TLVs (without the leading compression byte).
+pub fn decode_raw_topics(raw: &[u8]) -> Result<Vec<RawTopicItem>> {
+    let mut cursor = 0;
+    let mut out = Vec::new();
+    while cursor < raw.len() {
+        let id = *raw
+            .get(cursor)
+            .context("Truncated MessageCenter topic id")?;
+        let flags = *raw
+            .get(cursor + 1)
+            .context("Truncated MessageCenter topic flags")?;
+        cursor += 2;
+        let base_end = cursor + (flags >> 4) as usize;
+        let base = raw
+            .get(cursor..base_end)
+            .context("Truncated MessageCenter base data")?;
+        cursor = base_end;
+        let first = *raw
+            .get(cursor)
+            .context("Truncated MessageCenter extended length")?;
+        cursor += 1;
+        let size = if first & 128 == 0 {
+            first as usize
+        } else {
+            let second = *raw
+                .get(cursor)
+                .context("Truncated MessageCenter extended length")?;
+            cursor += 1;
+            (first as usize & 127) | ((second as usize) << 7)
+        };
+        let end = cursor + size;
+        let extended = raw
+            .get(cursor..end)
+            .context("Truncated MessageCenter extended data")?;
+        cursor = end;
+        out.push(RawTopicItem {
+            id,
+            flags,
+            base: base.to_vec(),
+            extended: extended.to_vec(),
+        });
+    }
+    Ok(out)
+}
+
 #[derive(Clone, Debug)]
 pub struct TopicAdvertisement {
     pub sequence: u8,
@@ -31,6 +90,19 @@ pub struct TopicAdvertisement {
 }
 
 impl TopicAdvertisement {
+    pub fn from_raw_topic(item: &RawTopicItem) -> Option<Self> {
+        let header = item.base.first()?;
+        if item.base.len() == 1 {
+            return None;
+        }
+        Some(Self {
+            sequence: header >> 1,
+            advanced: header & 1 != 0,
+            mimes: item.base[1..].to_vec(),
+            extended: item.extended.clone(),
+        })
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         ensure!(
             self.mimes.len() <= 7,
@@ -59,64 +131,25 @@ impl TopicAdvertisement {
             "Unsupported compressed MessageCenter clipboard transport: {}",
             raw[0]
         );
-        let mut cursor = 1;
         let mut active = false;
         let mut out = Vec::new();
-        while cursor < raw.len() {
-            let id = *raw
-                .get(cursor)
-                .context("Truncated MessageCenter topic id")?;
-            let flags = *raw
-                .get(cursor + 1)
-                .context("Truncated MessageCenter topic flags")?;
-            cursor += 2;
-            let base_end = cursor + (flags >> 4) as usize;
-            let base = raw
-                .get(cursor..base_end)
-                .context("Truncated MessageCenter base data")?;
-            cursor = base_end;
-            let first = *raw
-                .get(cursor)
-                .context("Truncated MessageCenter extended length")?;
-            cursor += 1;
-            let size = if first & 128 == 0 {
-                first as usize
-            } else {
-                let second = *raw
-                    .get(cursor)
-                    .context("Truncated MessageCenter extended length")?;
-                cursor += 1;
-                (first as usize & 127) | ((second as usize) << 7)
-            };
-            let end = cursor + size;
-            let extended = raw
-                .get(cursor..end)
-                .context("Truncated MessageCenter extended data")?;
-            cursor = end;
-            if id == 255 {
-                active = extended.get(..2) == Some(&[0, 2]);
+        for item in decode_raw_topics(&raw[1..])? {
+            if item.id == 255 {
+                active = item.extended.get(..2) == Some(&[0, 2]);
                 if active {
-                    let n = *extended
+                    let n = *item
+                        .extended
                         .get(2)
                         .context("Truncated dynamic clipboard topic")?
                         as usize;
-                    active = extended.get(3..3 + n) == Some(TOPIC_NAME.as_bytes());
+                    active = item.extended.get(3..3 + n) == Some(TOPIC_NAME.as_bytes());
                 }
                 continue;
             }
-            if id == 2 || (id == 254 && active) {
-                let Some(header) = base.first() else {
-                    continue;
-                };
-                if base.len() == 1 {
-                    continue;
-                }
-                out.push(Self {
-                    sequence: header >> 1,
-                    advanced: header & 1 != 0,
-                    mimes: base[1..].to_vec(),
-                    extended: extended.to_vec(),
-                });
+            if (item.id == 2 || (item.id == 254 && active))
+                && let Some(adv) = Self::from_raw_topic(&item)
+            {
+                out.push(adv);
             }
         }
         Ok(out)

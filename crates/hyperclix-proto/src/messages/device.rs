@@ -56,6 +56,7 @@ pub trait NetworkDeviceExt {
     fn lan_port_u16(&self) -> Option<u16>;
     fn lan_ip_addr(&self) -> Option<Ipv4Addr>;
     fn wifi_ssid_str(&self) -> Option<String>;
+    fn adv_key_bytes(&self) -> Option<[u8; 32]>;
 }
 
 impl NetworkDeviceExt for NetworkDevice {
@@ -91,6 +92,11 @@ impl NetworkDeviceExt for NetworkDevice {
             .as_deref()
             .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
             .filter(|ssid| !ssid.is_empty())
+    }
+
+    fn adv_key_bytes(&self) -> Option<[u8; 32]> {
+        let bytes = self.adv_key.as_deref()?;
+        bytes.try_into().ok()
     }
 }
 

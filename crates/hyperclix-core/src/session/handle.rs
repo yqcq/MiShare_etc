@@ -112,6 +112,7 @@ impl Session {
                 peer_lan: Mutex::new(None),
                 peer_lan_port: Mutex::new(None),
                 peer_services: Mutex::new(BTreeMap::new()),
+                peer_adv_key: Mutex::new(None),
                 peer_networking_raw: Mutex::new(None),
                 region: Mutex::new(region),
                 cast: Arc::new(CastPool::default()),
@@ -806,6 +807,10 @@ impl Session {
     /// Snapshot of all services advertised by the peer in `Networking` (`app:name -> data`).
     pub fn peer_services(&self) -> BTreeMap<String, Vec<u8>> {
         self.inner.peer_services.lock().unwrap().clone()
+    }
+    /// 32-byte AES-256-GCM advertising key (`NetworkDevice.adv_key`, field 13) learned from the peer.
+    pub fn peer_adv_key(&self) -> Option<[u8; 32]> {
+        *self.inner.peer_adv_key.lock().unwrap()
     }
     /// Raw protobuf bytes of the latest valid `Networking` module-0 message received from the peer.
     pub fn peer_networking_raw(&self) -> Option<Vec<u8>> {

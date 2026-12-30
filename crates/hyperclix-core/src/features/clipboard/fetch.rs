@@ -18,7 +18,7 @@ use crate::{
     },
     session::{Channel, ChannelEvent},
 };
-pub(super) fn inline_content(metadata: &TopicAdvertisement) -> Option<ClipboardContent> {
+pub(crate) fn inline_content(metadata: &TopicAdvertisement) -> Option<ClipboardContent> {
     // Single TEXT/HTML/BOTH advertisements carry the complete UTF-8 value inline
     // when shorter than the 2048-byte preview limit.
     if metadata.advanced

@@ -269,6 +269,7 @@ mod tests {
             full_id: Some(b"full".to_vec()),
             account_id: Some(b"acct".to_vec()),
             service_version: Some(0),
+            adv_key: Some(vec![0x42; 32]),
             services: Vec::new(),
             group: None,
             region: Some("CN".into()),
@@ -287,6 +288,7 @@ mod tests {
                 assert_eq!(device.lan_port_u16(), Some(34886));
                 assert_eq!(device.lan_ip_addr(), Some(Ipv4Addr::new(192, 168, 1, 20)));
                 assert_eq!(device.wifi_ssid_str().as_deref(), Some("HomeWiFi"));
+                assert_eq!(device.adv_key_bytes(), Some([0x42; 32]));
             }
             other => panic!("unexpected networking message: {other:?}"),
         }
