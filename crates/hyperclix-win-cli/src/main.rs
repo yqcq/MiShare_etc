@@ -958,6 +958,40 @@ async fn cmd_clipboard(args: &[String]) -> Result<()> {
     let clipboard = Clipboard::open(&session, &cache_dir).await?;
     let mut incoming = clipboard.subscribe();
     let mut clip_state = clipboard.closed();
+
+    #[cfg(target_os = "windows")]
+    let adv_key_store = hyperclix_core::proximity::AdvKeyStore::open_default();
+    #[cfg(target_os = "windows")]
+    if let Some(key) = session.peer_adv_key() {
+        let short_id = session.peer_short_id();
+        if !short_id.is_empty() {
+            if let Err(err) = adv_key_store.insert(&short_id, key) {
+                tracing::warn!("failed to persist adv_key for {short_id}: {err:#}");
+            } else {
+                println!("  adv_key cached         : {short_id} (pure-BLE clipboard recv enabled)");
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    let (adv_stop_tx, adv_stop_rx) = tokio::sync::watch::channel(false);
+    #[cfg(target_os = "windows")]
+    let (adv_tx, mut adv_rx) =
+        tokio::sync::mpsc::unbounded_channel::<hyperclix_core::proximity::BleAdvClipboardEvent>();
+    #[cfg(target_os = "windows")]
+    {
+        let uid = account.uid.clone();
+        let store = adv_key_store.clone();
+        let cb = std::sync::Arc::new(move |ev: hyperclix_core::proximity::BleAdvClipboardEvent| {
+            let _ = adv_tx.send(ev);
+        });
+        tokio::spawn(async move {
+            if let Err(err) =
+                hyperclix_core::proximity::watch_adv_clipboard(uid, store, adv_stop_rx, cb).await
+            {
+                tracing::warn!("BLE adv clipboard watcher failed: {err:#}");
+            }
+        });
+    }
     println!(
         "\nUniversal Clipboard active! cache={}",
         cache_dir.display()
@@ -1028,6 +1062,50 @@ async fn cmd_clipboard(args: &[String]) -> Result<()> {
                 }
                 break;
             }
+            adv_ev = async {
+                #[cfg(target_os = "windows")]
+                {
+                    adv_rx.recv().await
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    std::future::pending::<Option<hyperclix_core::proximity::BleAdvClipboardEvent>>().await
+                }
+            } => {
+                if let Some(adv_ev) = adv_ev {
+                    match adv_ev.inline {
+                        Some(content) => {
+                            if let Some(ref text) = content.text {
+                                #[cfg(target_os = "windows")]
+                                {
+                                    if last_remote_text.as_deref() != Some(text.as_str()) {
+                                        println!("  [RECV TEXT (BLE-ADV)] {}", preview_text(text));
+                                        if sync_system {
+                                            match clipboard_win::write_text(text) {
+                                                Ok(()) => {
+                                                    last_remote_text = Some(text.clone());
+                                                    last_seq = clipboard_win::sequence_number();
+                                                    println!("    -> copied to Windows clipboard");
+                                                }
+                                                Err(err) => println!("    -> failed to write Windows clipboard: {err:#}"),
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(ref html) = content.html {
+                                println!("  [RECV HTML (BLE-ADV)] {} bytes", html.len());
+                            }
+                        }
+                        None => {
+                            println!(
+                                "  [RECV META (BLE-ADV)] device={} seq={} (non-inline/large item; upgrade to LAN/Direct to fetch)",
+                                adv_ev.device_id, adv_ev.metadata.sequence
+                            );
+                        }
+                    }
+                }
+            }
             ev = incoming.recv() => match ev {
                 Ok(content) => {
                     if let Some(ref text) = content.text {
@@ -1083,6 +1161,8 @@ async fn cmd_clipboard(args: &[String]) -> Result<()> {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    let _ = adv_stop_tx.send(true);
     if let Err(err) = clipboard.close().await {
         tracing::warn!("clipboard close error: {err:#}");
     }

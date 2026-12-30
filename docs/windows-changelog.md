@@ -1,5 +1,15 @@
 # HyperClix Windows Release Notes
 
+## v1.1.0-win.4 (2026-12-30)
+
+### Added
+- **Pure-BLE phone → PC short clipboard text reception (`0x038F` / `0xA2` encrypted extended advertisements)**:
+  - Added `optional bytes adv_key = 13;` to `NetworkDevice` in `crates/hyperclix-proto/proto/lyra.proto`, `adv_key_bytes()` helper, and `Session::peer_adv_key()`.
+  - Added `crates/hyperclix-core/src/transport/ble/adv_msg.rs` implementing Xiaomi `0x038F` / `0xA2` extended-advertising parsing, AES-256-GCM decryption via OpenSSL `CipherCtx` (direct 32-byte `adv_key`, 2-byte `iv_short` nonce, 4-byte truncated tag, empty AAD), `AdvMessageDedup`, `AdvKeyStore` (`data_dir()/adv_keys.json`), and unit tests using synthetic vectors.
+  - Reused MessageCenter topic TLV decoding by extracting `RawTopicItem` / `decode_raw_topics()` / `TopicAdvertisement::from_raw_topic()` in `crates/hyperclix-proto/src/messages/clipboard.rs`.
+  - Added low-power passive WinRT extended-advertising listener `watch_adv_clipboard()` (`BluetoothLEScanningMode::Passive`) in `crates/hyperclix-core/src/transport/ble/scan_win.rs` (verified on real hardware with instant clipboard delivery).
+  - Wired `AdvKeyStore` + `watch_adv_clipboard()` into `hyperclix-win-gui` (logs as `文本 · BLE` with 3-second dedup against LAN, and surfaces a hint for non-inline/large items) and `hyperclix-win-cli` (`clipboard` subcommand).
+
 ## v1.1.0-win.3 (2026-12-29)
 
 ### Added

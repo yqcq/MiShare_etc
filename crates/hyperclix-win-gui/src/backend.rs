@@ -9,7 +9,10 @@ use hyperclix_core::{
     discovery::{self, DeviceEndpoint},
     hotspot::LYRA_AP_SERVICE,
     mishare::{MiShare, TransferEvent, TransferTask},
-    proximity::{BleDevice, NearbyOptions, NearbyScanner, UpgradeClient},
+    proximity::{
+        AdvKeyStore, BleAdvClipboardEvent, BleDevice, NearbyOptions, NearbyScanner, UpgradeClient,
+        watch_adv_clipboard,
+    },
 };
 use std::{
     collections::HashSet,
@@ -185,6 +188,7 @@ struct WorkerState {
     session: Option<Session>,
     session_watch_stop: Option<watch::Sender<bool>>,
     clipboard: Option<ActiveClipboard>,
+    adv_key_store: AdvKeyStore,
     transfer: Option<TransferTask>,
     recv_loop_stop: Option<watch::Sender<bool>>,
     recv_current_task: Arc<Mutex<Option<TransferTask>>>,
@@ -214,6 +218,7 @@ impl WorkerState {
             session: None,
             session_watch_stop: None,
             clipboard: None,
+            adv_key_store: AdvKeyStore::open_default(),
             transfer: None,
             recv_loop_stop: None,
             recv_current_task: Arc::new(Mutex::new(None)),
@@ -1713,6 +1718,7 @@ async fn install_session(
 
     let is_direct = session.link_kind() == Some(LinkKind::Direct);
     let is_ble = session.link_kind() == Some(LinkKind::Ble);
+    persist_session_adv_key(state, &session);
     state.session = Some(session);
     state.session_watch_stop = Some(stop_tx);
     if is_direct {
@@ -1928,6 +1934,19 @@ async fn disconnect_session(
     }
 }
 
+fn persist_session_adv_key(state: &WorkerState, session: &Session) {
+    if let Some(key) = session.peer_adv_key() {
+        let short_id = session.peer_short_id();
+        if !short_id.is_empty()
+            && let Err(err) = state.adv_key_store.insert(&short_id, key)
+        {
+            tracing::warn!(target: "clipboard", "[clipboard] failed to persist adv_key for {short_id}: {err:#}");
+        } else if !short_id.is_empty() {
+            tracing::info!(target: "clipboard", "[clipboard] cached adv_key for {short_id} (pure-BLE clipboard recv ready)");
+        }
+    }
+}
+
 async fn start_clipboard(state: &mut WorkerState, on_event: &EventCallback) {
     if state.clipboard.is_some() {
         return;
@@ -1937,10 +1956,25 @@ async fn start_clipboard(state: &mut WorkerState, on_event: &EventCallback) {
         emit_status(on_event, 2, "请先连接设备再开启剪贴板同步");
         return;
     };
+    persist_session_adv_key(state, &session);
+    let account_uid = state.account.as_ref().map(|a| a.uid.clone());
+    let key_store = state.adv_key_store.clone();
     let cache = settings::clipboard_cache_dir();
     match Clipboard::open(&session, &cache).await {
         Ok(clipboard) => {
             let (stop_tx, mut stop_rx) = watch::channel(false);
+            let (adv_tx, mut adv_rx) = mpsc::unbounded_channel::<BleAdvClipboardEvent>();
+            if let Some(uid) = account_uid {
+                let adv_stop = stop_rx.clone();
+                let adv_cb = Arc::new(move |ev: BleAdvClipboardEvent| {
+                    let _ = adv_tx.send(ev);
+                });
+                tokio::spawn(async move {
+                    if let Err(err) = watch_adv_clipboard(uid, key_store, adv_stop, adv_cb).await {
+                        tracing::warn!(target: "clipboard", "[clipboard] BLE adv clipboard watcher failed: {err:#}");
+                    }
+                });
+            }
             let mut incoming = clipboard.subscribe();
             let mut clip_closed = clipboard.closed();
             let clip_for_poll = clipboard.clone();
@@ -1948,6 +1982,7 @@ async fn start_clipboard(state: &mut WorkerState, on_event: &EventCallback) {
             tokio::spawn(async move {
                 let mut last_seq = clipboard_win::sequence_number();
                 let mut last_text: Option<String> = None;
+                let mut last_inbound_at: Option<Instant> = None;
                 let mut poll = tokio::time::interval(Duration::from_millis(350));
                 poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -1967,6 +2002,56 @@ async fn start_clipboard(state: &mut WorkerState, on_event: &EventCallback) {
                                 break;
                             }
                         }
+                        adv_ev = adv_rx.recv() => {
+                            if let Some(adv_ev) = adv_ev {
+                                match adv_ev.inline {
+                                    Some(content) => {
+                                        let text_payload = match (content.text, content.html) {
+                                            (Some(text), _) => Some(("文本 · BLE", text)),
+                                            (None, Some(html)) => {
+                                                let stripped = strip_html_tags(&html);
+                                                let chosen = if stripped.is_empty() { html } else { stripped };
+                                                Some(("HTML · BLE", chosen))
+                                            }
+                                            (None, None) => None,
+                                        };
+                                        if let Some((kind, text)) = text_payload {
+                                            let is_dup = last_text.as_deref() == Some(text.as_str())
+                                                && last_inbound_at.is_some_and(|t| t.elapsed() < Duration::from_secs(3));
+                                            if !is_dup {
+                                                match clipboard_win::write_text(&text) {
+                                                    Ok(()) => {
+                                                        last_text = Some(text.clone());
+                                                        last_inbound_at = Some(Instant::now());
+                                                        last_seq = clipboard_win::sequence_number();
+                                                    }
+                                                    Err(err) => {
+                                                        tracing::warn!(target: "clipboard_ui", "write_text (BLE adv) failed: {err:#}");
+                                                        emit_status(&on_ev, 3, format!("写入 Windows 剪贴板失败: {err:#}"));
+                                                    }
+                                                }
+                                                on_ev(BackendEvent::ClipboardLog(ClipboardLogView {
+                                                    direction: "收到",
+                                                    is_outgoing: false,
+                                                    kind,
+                                                    timestamp: now_hms(),
+                                                    preview: preview_text(&text),
+                                                    copy_value: text,
+                                                    open_path: String::new(),
+                                                }));
+                                            }
+                                        }
+                                    }
+                                    None => {
+                                        emit_status(
+                                            &on_ev,
+                                            0,
+                                            "检测到手机复制了长文本/图片/文件，可升级 LAN / 直连拉取完整内容",
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         ev = incoming.recv() => match ev {
                             Ok(content) => {
                                 let text_payload = match (content.text, content.html) {
@@ -1979,25 +2064,30 @@ async fn start_clipboard(state: &mut WorkerState, on_event: &EventCallback) {
                                     (None, None) => None,
                                 };
                                 if let Some((kind, text)) = text_payload {
-                                    match clipboard_win::write_text(&text) {
-                                        Ok(()) => {
-                                            last_text = Some(text.clone());
-                                            last_seq = clipboard_win::sequence_number();
+                                    let is_dup = last_text.as_deref() == Some(text.as_str())
+                                        && last_inbound_at.is_some_and(|t| t.elapsed() < Duration::from_secs(3));
+                                    if !is_dup {
+                                        match clipboard_win::write_text(&text) {
+                                            Ok(()) => {
+                                                last_text = Some(text.clone());
+                                                last_inbound_at = Some(Instant::now());
+                                                last_seq = clipboard_win::sequence_number();
+                                            }
+                                            Err(err) => {
+                                                tracing::warn!(target: "clipboard_ui", "write_text failed: {err:#}");
+                                                emit_status(&on_ev, 3, format!("写入 Windows 剪贴板失败: {err:#}"));
+                                            }
                                         }
-                                        Err(err) => {
-                                            tracing::warn!(target: "clipboard_ui", "write_text failed: {err:#}");
-                                            emit_status(&on_ev, 3, format!("写入 Windows 剪贴板失败: {err:#}"));
-                                        }
+                                        on_ev(BackendEvent::ClipboardLog(ClipboardLogView {
+                                            direction: "收到",
+                                            is_outgoing: false,
+                                            kind,
+                                            timestamp: now_hms(),
+                                            preview: preview_text(&text),
+                                            copy_value: text,
+                                            open_path: String::new(),
+                                        }));
                                     }
-                                    on_ev(BackendEvent::ClipboardLog(ClipboardLogView {
-                                        direction: "收到",
-                                        is_outgoing: false,
-                                        kind,
-                                        timestamp: now_hms(),
-                                        preview: preview_text(&text),
-                                        copy_value: text,
-                                        open_path: String::new(),
-                                    }));
                                 }
                                 for file in content.files {
                                     let path_str = file.path.to_string_lossy().into_owned();
